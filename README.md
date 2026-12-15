@@ -128,7 +128,21 @@ ssh -N -L 6010:127.0.0.1:6010 -L 6011:127.0.0.1:6011 -p PORT USER@HOST
 
 ## G1 全量扩展
 
-在 [BONES-SEED](https://huggingface.co/datasets/bones-studio/seed/tree/main) 接受访问条件后，单独准备 `g1.tar.gz` 与元数据。数据已重定向到 G1。原始 120 Hz CSV 使用厘米、欧拉角和角度制，需专用转换。大盘上解压得到 `g1/csv/*/*.csv`，再按下列流程处理。预留独立工作目录，避免旧数据混入。
+获得 [BONES-SEED](https://huggingface.co/datasets/bones-studio/seed/tree/main) 访问权限后，在空间充足的本机或服务器上进入 `G1-L40`。用同一账号完成 [Hugging Face 命令行登录](https://huggingface.co/docs/hub/datasets-gated#access-gated-datasets-as-a-user)。只下载 [G1 动作压缩包](https://huggingface.co/datasets/bones-studio/seed/blob/2f59b2077b9da34dd4e43618e705c7cb962c9a66/g1.tar.gz)与[筛选用元数据](https://huggingface.co/datasets/bones-studio/seed/blob/2f59b2077b9da34dd4e43618e705c7cb962c9a66/metadata/seed_metadata_v004.parquet)，共 23,504,473,523 字节。使用独立的 Python 环境下载，训练环境可保持不变。
+
+```bash
+python -m pip install "huggingface-hub==2.7.0"
+hf auth login
+python fetch_bones.py --workers 8
+# 可选，离线复核两个文件的大小与 SHA-256
+python fetch_bones.py --verify-only
+```
+
+默认保存到 `data/bones_seed`，也可用 `--out` 指定目录。脚本固定数据版本并逐文件核对 SHA-256。已有同名文件若校验失败会停止，避免覆盖。脚本不解压、不训练。数据与登录凭据不应提交到 Git。
+
+`--workers 8` 通过 8 个连接分段下载压缩包，按 128 MiB 分段保存进度。中断后在同一目录重跑即可续传。合并时临时占用约 47 GB，建议预留 50 GB，目标文件系统需支持硬链接。整包校验通过后会清除分段。省略 `--workers` 时使用 Hugging Face 默认下载方式，适合空间有限的机器。避免同时在同一目录执行两次下载。
+
+数据已重定向到 G1。原始 120 Hz CSV 使用厘米、欧拉角和角度制，需专用转换。大盘上解压得到 `g1/csv/*/*.csv`，再按下列流程处理。预留独立工作目录，避免旧数据混入。
 
 ```bash
 D=/path/to/bones_seed
