@@ -32,7 +32,7 @@
 
 - 推荐 Linux x86_64，NVIDIA 驱动、Python 3.13、Git、FFmpeg（libx264）及 EGL。使用单独虚拟环境，锁定 PyTorch 2.14.1+cu126、MuJoCo 和 MuJoCo Warp 3.16.0。已有 Isaac Sim、Isaac Lab、ROS 2 可保留。
 - 启动器默认使用单张 L40。双卡训练时每个进程独占一张卡，各自加载动作库和模型，显存需按单卡估算。复现作者在 A100 上记录的 LAFAN1 与 BONES 峰值分别约 20.9、33.7 GB，见[实验记录](https://github.com/Camtrixxx/SuperMimic/blob/main/docs/repro/PROGRESS.md)。L40 需要独立测量。作者仓库[一个较早版本](https://github.com/HybridRobotics/supermimic/commit/726b481b4e679ab0e1fccdf82e791962d5157f13)的全量 GenCoord 峰值达 64,056 MiB，显存需求与代码版本、数据量和批量相关。
-- 56 核、480 GiB 内存适合数据转换和并发实验。50 GB 数据盘优先用于小样本和 LAFAN1。完整 BONES 流程会同时存放 23.5 GB 的 G1 压缩包、解压数据、转换结果、约 13 GB 的打包数组和快照。建议另备约 150–200 GB 可用空间，具体以文件实际大小为准。
+- 56 核、480 GiB 内存的主机可把 BONES 解压与转换放到内存临时盘，50 GB 数据盘保留打包结果与快照。开工前分别用 `df -h / /dev/shm .` 检查各个文件系统的余量，并确认容器的可用内存。
 
 ## 准备环境和动作
 
@@ -128,17 +128,49 @@ python fetch_bones.py --verify-only
 
 `--workers 8` 通过 8 个连接分段下载压缩包，按 128 MiB 分段保存进度。中断后在同一目录重跑即可续传。合并时临时占用约 47 GB，建议预留 50 GB，目标文件系统需支持硬链接。整包校验通过后会清除分段。省略 `--workers` 时使用 Hugging Face 默认下载方式，适合空间有限的机器。避免同时在同一目录执行两次下载。
 
-数据已重定向到 G1。原始 120 Hz CSV 使用厘米、欧拉角和角度制，需专用转换。大盘上解压得到 `g1/csv/*/*.csv`，再按下列流程处理。预留独立工作目录，避免旧数据混入。
+### 用内存临时盘解压和转换
+
+固定版本的压缩包实测包含 142,220 个 CSV，内容合计 51,527,587,825 字节。压缩包、元数据和全部 CSV 同时保留约需 75.03 GB，尚未计入文件系统开销、转换中间文件及训练数据。系统盘和数据盘分别挂载，不能直接相加作为同一目录的可用容量。
+
+以下方案适用于拥有 240 GiB 可用 `/dev/shm` 和充足内存的服务器。内存临时盘会占用容器内存，实例重启后其中的文件可能丢失。保留本地原始文件。服务器的当前目录应为数据盘中的 `G1-L40`。先在服务器创建私有临时目录，保持这个终端打开。
 
 ```bash
-D=/path/to/bones_seed
+umask 077
+D=$(mktemp -d /dev/shm/supermimic-g1.XXXXXXXX) && mkdir "$D/metadata"
+printf '%s\n' "$D"
+df -h "$D" .
+```
+
+在本机 `G1-L40` 目录运行 `sftp -P PORT USER@HOST`，将下面的 `REMOTE_DIR` 替换为服务器刚打印的目录。若中途断线，重新进入同一临时目录，对未传完的同版本文件把 `put` 改为 `reput` 即可续传。
+
+```text
+cd REMOTE_DIR
+put data/bones_seed/metadata/seed_metadata_v004.parquet metadata/seed_metadata_v004.parquet
+put data/bones_seed/g1.tar.gz g1.tar.gz
+bye
+```
+
+回到服务器终端，校验成功后再解压。原始 G1 数据为 120 Hz，使用厘米、欧拉角和角度制，需要专用转换。逐段文件在内存临时盘生成，最终打包结果直接写入数据盘。[多卡复现实验](https://github.com/Camtrixxx/SuperMimic/blob/a6ae3e2fb5231b0f1b99eb8d70c4cb1e2b8ba6c5/docs/repro/PROGRESS.md)的打包库约 13 GB，实际以转换结果为准。下列操作不会启动训练。
+
+```bash
+set -eu
+test -d "${D:?请先指定临时目录}"
 B="$PWD/.runtime/SuperMimic/.venv/bin"
+OUT="$PWD/data/bones_seed/packed_final"
+test ! -e "$OUT"
+"$B/python" fetch_bones.py --verify-only --out "$D"
+tar -xzf "$D/g1.tar.gz" -C "$D" --no-same-owner --no-same-permissions
+test "$(find "$D/g1/csv" -type f -name '*.csv' | wc -l)" -eq 142220
 "$B/sm-bones-name-filter" --metadata "$D/metadata/seed_metadata_v004.parquet" --out-keep "$D/keep_names.txt"
 "$B/sm-convert" --input-glob "$D/g1/csv/*/*.csv" --output-dir "$D/npz_name_filtered" \
   --format bones --input-fps 120 --keep-list "$D/keep_names.txt"
 "$B/sm-feasibility" --npz-glob "$D/npz_name_filtered/*.npz" --out "$D/feasibility.parquet"
 "$B/sm-bones-finalize" --data "$D"
-"$B/python" -m mjlab.scripts.pack_motions --input "$D/npz_final/*.npz" --output "$D/packed_final"
+"$B/python" -m mjlab.scripts.pack_motions --input "$D/npz_final/*.npz" --output "$OUT"
+du -sh "$OUT"
+df -h "$OUT"
 ```
+
+`npz_final` 使用指向中间文件的符号链接。需要独立评测时，请在释放临时目录前完成评测或另存所需动作的实际文件。训练时使用 `packed_final`，另为快照、日志及录像保留空间。
 
 论文从 142,220 段中按名称排除台阶、道具等，余 129,667 段。再剔除悬高支撑、穿地和静止漂脚，余 129,514 段，约 264.56 小时。[部分筛选细节没有完整公开](https://github.com/HybridRobotics/supermimic/issues/31)，复现版得到 129,543 段。全量训练可把 `MOTION` 指向打包目录，设置 `BONES=1 LAST=320000 SAVE=8000`。该预设启用余弦学习率和复现版的半数无动作噪声采集。独立评测使用 `npz_final/*.npz`。
