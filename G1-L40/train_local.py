@@ -59,6 +59,7 @@ class LocalRunner(supermimic_runner.SuperMimicRunner):
         self.assessments.on_snapshot(run, snapshot, step)
 
     def run(self):
+        from ddp_cleanup_g1 import finish_distributed
         from reliability import run_reliable
         if os.getenv("SM_TRAIN_APPROVAL") != "开始训练":
             raise RuntimeError("缺少本次训练授权")
@@ -66,15 +67,14 @@ class LocalRunner(supermimic_runner.SuperMimicRunner):
         complete = False
         try:
             run_reliable(self)
-            if self.cfg.world_size > 1:
-                import torch.distributed as dist
-                if dist.is_initialized():
-                    dist.destroy_process_group()
+            finish_distributed(self)
             complete = True
         finally:
             log_module.wandb = old
             if self.assessments:
+                print(f"[分布式收尾] rank={self.cfg.rank} 开始独立评测收尾，正常完成={complete}", flush=True)
                 self.assessments.finish(complete)
+                print(f"[分布式收尾] rank={self.cfg.rank} 独立评测收尾已返回", flush=True)
             if self.capture:
                 self.capture.finish()
             if self.monitor:
