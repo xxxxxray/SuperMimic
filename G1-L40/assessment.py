@@ -19,8 +19,20 @@ class Assessments:
         if self.period and self.full_period % self.period:
             raise ValueError("全量评测间隔应为常规评测间隔的整数倍，设为 0 则仅在末轮做全量")
         self.gpu = os.environ["EVAL_GPU"]
+        self.shared = self.gpu in os.getenv("SM_GPU_LIST", "").split(",")
         self.active = self.final = None
         self.deferred = []
+
+    def available(self):
+        if not self.shared:
+            return True
+        try:
+            free = subprocess.check_output(
+                ["nvidia-smi", "-i", self.gpu, "--query-gpu=memory.free",
+                 "--format=csv,noheader,nounits"], text=True, timeout=3)
+            return int(free.strip()) >= 10240
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
 
     def on_snapshot(self, run, snapshot, step):
         if not self.period:
@@ -36,12 +48,12 @@ class Assessments:
         if not step or (not milestone and step % self.period):
             return
         self.poll()
-        if self.active:
+        if self.active or self.deferred or not self.available():
             if milestone:
                 self.deferred.append((run, snapshot, bool(full)))
-                self.log(run, f"保留第 {step} 轮评测，待当前评测完成后执行。")
+                self.log(run, f"保留第 {step} 轮评测，等待评测空闲且显存充足。")
                 return
-            self.log(run, f"第 {step} 轮跳过独立评测，上一次评测仍在运行。可对保留的快照补测。")
+            self.log(run, f"第 {step} 轮评测忙或可用显存不足，跳过普通抽样，可对保留的快照补测。")
             return
         self.launch(run, snapshot, bool(full))
 
@@ -64,11 +76,17 @@ class Assessments:
             cmd += ["--split", "full", "--train-motion-file", motion]
         else:
             cmd += ["--split", "sample", "--limit", str(self.limit)]
+        suite = Path(__file__).with_name("video_suite_g1.json")
+        if self.count == 129543 and suite.exists() and int(snapshot.stem[2:]) in MILESTONES:
+            cmd += ["--video-suite", str(suite)]
+            cmd[cmd.index("--video-seconds")+1] = "16"
         child = {k: v for k, v in os.environ.items()
                  if not k.startswith(("TORCHELASTIC_", "MASTER_", "GROUP_", "ROLE_"))
                  and k not in ("RANK", "LOCAL_RANK", "LOCAL_WORLD_SIZE", "WORLD_SIZE",
                                "SM_TRAIN_APPROVAL", "RESUME")}
         child.update(CUDA_VISIBLE_DEVICES=self.gpu, MUJOCO_EGL_DEVICE_ID=self.gpu)
+        if self.shared:
+            child["EVAL_CUDA_FRACTION"] = "0.10"
         try:
             with path.open("w") as f:
                 proc = subprocess.Popen(cmd, env=child, stdout=f, stderr=subprocess.STDOUT)
@@ -86,6 +104,19 @@ class Assessments:
                 self.active = None
                 self.log(run, f"评测退出码 {code}，详见 {path.name}")
         if not self.active and self.deferred:
+            if not self.available():
+                if not wait:
+                    return
+                # Training ranks have destroyed their process group. Give the
+                # nonzero ranks time to exit and release their GPU contexts.
+                for _ in range(60):
+                    time.sleep(1)
+                    if self.available():
+                        break
+                else:
+                    run, snapshot, _ = self.deferred.pop(0)
+                    self.log(run, f"{snapshot.name} 未评测，显存不足或查询失败，需离线补测。")
+                    return
             self.launch(*self.deferred.pop(0))
 
     def finish(self, complete):

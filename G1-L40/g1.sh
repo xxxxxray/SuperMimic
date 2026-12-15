@@ -13,6 +13,13 @@ export TORCHINDUCTOR_CACHE_DIR="$runtime/inductor" TRITON_CACHE_DIR="$runtime/tr
 export OMP_NUM_THREADS=2 TORCHINDUCTOR_COMPILE_THREADS=4
 unset PYTHONPATH PYTHONHOME VIRTUAL_ENV
 mode=${1:-help}
+if [[ "$mode" == config || "$mode" == train ]]; then
+  GPUS=${GPUS:-0,1,2,3}
+  BONES=${BONES:-1}
+  SOLVER_ITERS=${SOLVER_ITERS:-20}
+  EVAL_GPU=${EVAL_GPU:-3}
+  export BONES
+fi
 gpus=${GPUS:-0}
 fail() { printf '%s\n' "$*" >&2; exit 2; }
 [[ "${ROBOT:-G1}" == G1 ]] || fail "Only Unitree G1 is supported"
@@ -27,6 +34,7 @@ if [[ -v LAST ]]; then target_args=(--target "$LAST"); fi
 case "$mode" in
   plan)
     exec "$bin/python" "$here/schedule_g1.py" "${target_args[@]}" ;;
+  config) ;; # Parse the exact same arguments as train, never call torchrun.
   setup)
     py=${PYTHON313:-/opt/conda/bin/python}
     "$py" -c 'import sys; assert sys.version_info[:2] == (3, 13), "need Python 3.13"'
@@ -83,8 +91,10 @@ case "$mode" in
     export CUDA_VISIBLE_DEVICES="$gpus" PYTHONPATH="$runtime/onnx-cpu"
     exec "$bin/python" "$here/eval_g1.py" "$@" ;;
   smoke|train)
-    [[ "${SM_TRAIN_APPROVAL:-}" == '开始训练' ]] || fail '尚未获得明确训练授权，已退出。' ;;
-  *) echo '用法 bash g1.sh plan | setup | convert | prepare | check | nccl | board | eval | export | replay'
+    [[ "${SM_TRAIN_APPROVAL:-}" == '开始训练' ]] || fail '尚未获得明确训练授权，已退出。'
+    exec 9>"$runtime/g1-training.lock"
+    flock -n 9 || fail '已有 G1 训练任务，拒绝重复启动。' ;;
+  *) echo '用法 bash g1.sh plan | config | setup | convert | prepare | check | nccl | board | eval | export | replay'
      echo '训练与试训均需单独授权。详见中文操作说明。'
      exit 2 ;;
 esac
@@ -117,14 +127,18 @@ case "$n" in
   3) lr=0.000346410161513775 ;; 4) lr=0.0004 ;;
 esac
 [[ -x "$bin/python" && $(git -C "$repo" rev-parse HEAD) == "$rev" ]] || fail '请先检查固定版本与虚拟环境'
+if [[ "$mode" != smoke ]]; then
+  [[ "$BONES" == 1 && "$motion" == "$here/data/bones_seed/packed_final" && -d "$motion" ]] || fail '正式任务仅接受已验收的 G1 全量库'
+  [[ "$gpus" == 0,1,2,3 && "$EVAL_GPU" == 3 ]] || fail '四卡训练使用 0,1,2,3，独立评测使用 3'
+  echo 'd7beeca26a39c667a0954ac46edf4813e55aff3c2edc51b4bf7f7a994e658a41  data/bones_seed/packed_final/SHA256SUMS' | sha256sum -c -
+fi
 [[ -e "$motion" ]] || compgen -G "$motion" >/dev/null || fail "找不到动作 $motion"
-if [[ -d "$motion" ]]; then
+if [[ -d "$motion" && "$mode" != config ]]; then
   [[ -f "$motion/SHA256SUMS" ]] || fail '打包动作目录缺少校验清单'
   (cd "$motion" && sha256sum -c SHA256SUMS)
 fi
 name="G1_${mode}_${n}gpu_$(date +%Y%m%d-%H%M%S)_$$"
-cmd=("$bin/python" -u -m torch.distributed.run --standalone --nproc-per-node "$n"
-     "$here/train_local.py" "$task"
+args=("$task"
      --motion-file "$motion" --num-envs "$envs" --env.seed "${SEED:-0}"
      --runner.run-name "$name" --runner.actor-obs proprio --runner.history-length 10
      --runner.max-iterations "$last" --runner.save-interval "$save"
@@ -133,11 +147,17 @@ cmd=("$bin/python" -u -m torch.distributed.run --standalone --nproc-per-node "$n
      --runner.clean-action-frac "${CLEAN_ACTION_FRAC:-0.0}")
 if [[ -n "${SOLVER_ITERS:-}" ]]; then
   [[ "$SOLVER_ITERS" =~ ^[1-9][0-9]*$ ]] || fail '求解器迭代上限须为正整数'
-  cmd+=(--env.sim.mujoco.iterations "$SOLVER_ITERS")
+  args+=(--env.sim.mujoco.iterations "$SOLVER_ITERS")
 fi
 if [[ "${BONES:-0}" == 1 ]]; then
-  cmd+=(--runner.lr-schedule cosine --runner.lr-decay-iters 250000 --runner.lr-final-ratio 0.03)
+  args+=(--runner.lr-schedule cosine --runner.lr-decay-iters 250000 --runner.lr-final-ratio 0.03)
 fi
+if [[ "$mode" != smoke ]]; then
+  "$bin/python" "$here/check_plan_g1.py" "${args[@]}"
+  if [[ "$mode" == config ]]; then exit 0; fi
+fi
+cmd=("$bin/python" -u -m torch.distributed.run --standalone --nproc-per-node "$n"
+     "$here/train_local.py" "${args[@]}")
 mkdir -p logs/stdout
 {
   printf 'CUDA_VISIBLE_DEVICES=%s EVAL_GPU=%s ' "$gpus" "$EVAL_GPU"

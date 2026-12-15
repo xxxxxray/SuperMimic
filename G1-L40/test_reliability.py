@@ -173,7 +173,8 @@ class CheckpointTests(unittest.TestCase):
         r.task_id = "SuperMimic-GenCoord-G1"
         r.env.num_envs = 2
         r.env.unwrapped.step_dt = 0.02
-        r.env.unwrapped.cfg = Box(decimation=4)
+        r.env.unwrapped.cfg = Box(decimation=4, seed=0)
+        r.env.unwrapped.sim.mj_model = Box(opt=Box(iterations=20))
         r.motion.fk = Box(joint_names=["hip"])
         r.motion_cmd.cfg = Box(body_names=["torso"])
         r.cfg = make_dataclass("Config", ["rank", "max_iterations", "lr"])(0, 20, 0.001)
@@ -182,7 +183,12 @@ class CheckpointTests(unittest.TestCase):
             setattr(r.motion, field, torch.arange(2))
         original = rel._fingerprint(r)
         r.cfg.rank, r.cfg.max_iterations = 1, 100
+        self.assertNotEqual(rel._fingerprint(r), original)
+        r.env.unwrapped.cfg.seed = 1
         self.assertEqual(rel._fingerprint(r), original)
+        r.env.unwrapped.sim.mj_model.opt.iterations = 10
+        self.assertNotEqual(rel._fingerprint(r), original)
+        r.env.unwrapped.sim.mj_model.opt.iterations = 20
         r.cfg.lr = 0.002
         self.assertNotEqual(rel._fingerprint(r), original)
         r.cfg.lr = 0.001

@@ -66,6 +66,10 @@ class LocalRunner(supermimic_runner.SuperMimicRunner):
         complete = False
         try:
             run_reliable(self)
+            if self.cfg.world_size > 1:
+                import torch.distributed as dist
+                if dist.is_initialized():
+                    dist.destroy_process_group()
             complete = True
         finally:
             log_module.wandb = old

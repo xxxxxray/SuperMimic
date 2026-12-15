@@ -222,6 +222,8 @@ def _fingerprint(r):
     return json.loads(json.dumps(dict(
         version=FORMAT, task=r.task_id, config=cfg, num_envs=r.env.num_envs,
         dt=r.env.unwrapped.step_dt, decimation=r.env.unwrapped.cfg.decimation,
+        solver_iterations=int(r.env.unwrapped.sim.mj_model.opt.iterations),
+        base_seed=int(r.env.unwrapped.cfg.seed) - r.cfg.rank,
         joints=list(r.motion.fk.joint_names), bodies=list(r.motion_cmd.cfg.body_names),
         motion_sha256=motion_digest(r.motion),
         optimizers=[type(opt).__name__ for opt in r._all_optimizers()],

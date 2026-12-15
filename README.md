@@ -4,9 +4,9 @@
 
 [开训前验收报告](docs/开训前验收报告.md) · [当前进度](docs/项目进度.md) · [论文与实现对照](docs/算法对照.md) · [环境与预检](docs/环境与预检.md) · [数据验收](docs/数据验收.md)
 
-2026 年 12 月 16 日，已准备 40 段 LAFAN1 和 129,543 段 BONES-SEED。服务器只运行中文看板与 TensorBoard，尚未训练。后续只考虑宇树 G1。
+2026 年 12 月 16 日，已准备 40 段 LAFAN1 和 129,543 段 BONES-SEED。用户已授权使用四张 L40 共同训练一个模型。实际进展见[项目进度](docs/项目进度.md)。后续只考虑宇树 G1。
 
-**等待用户明确下达“开始训练”指令。** 安装、转换数据、预检和打开看板均不会训练。准备阶段没有训练好的策略。下文的轮次、批量和录像频率是可修改的实验起点。
+本次授权限一条累计不超过 60,000 轮的 G1 全量训练轨迹。安装、数据转换、无学习预检和看板均不触发训练。不要重复启动。
 
 ## 论文怎样训练
 
@@ -33,7 +33,7 @@
 [作者开源版](https://github.com/HybridRobotics/supermimic/tree/278681ec185fe031a30c63b17cd6ca0eb9102f1b)有两种 G1 表示。该版训练入口按单设备创建环境。此处固定使用[第三方多卡复现](https://github.com/Camtrixxx/SuperMimic/tree/a6ae3e2fb5231b0f1b99eb8d70c4cb1e2b8ba6c5)及其锁定的 [MJLab](https://github.com/HybridRobotics/mjlab_research/tree/dd51a9fcc98791a2f0b018b3c7f71a3eefd5ecdd)，另加训练录像和中文监控。复现版使用 Muon 与 Adam，支持 NCCL 梯度同步、离线评测和本地快照。不要把不同版本的 `mjlab`、动作接口和权重混用。
 
 - 推荐 Linux x86_64，NVIDIA 驱动、Python 3.13、Git、FFmpeg（libx264）及 EGL。使用单独虚拟环境，锁定 PyTorch 2.14.1+cu126、MuJoCo 和 MuJoCo Warp 3.16.0。已有 Isaac Sim、Isaac Lab、ROS 2 可保留。
-- 启动器默认使用单张 L40。双卡训练时每个进程独占一张卡，各自加载动作库和模型，显存需按单卡估算。复现作者在 A100 上记录的 LAFAN1 与 BONES 峰值分别约 20.9、33.7 GB，见[实验记录](https://github.com/Camtrixxx/SuperMimic/blob/main/docs/repro/PROGRESS.md)。L40 需要独立测量。作者仓库[一个较早版本](https://github.com/HybridRobotics/supermimic/commit/726b481b4e679ab0e1fccdf82e791962d5157f13)的全量 GenCoord 峰值达 64,056 MiB，显存需求与代码版本、数据量和批量相关。
+- 正式训练固定使用四张 L40。分布式训练时每个进程独占一张卡，各自加载动作库和模型，显存需按单卡估算。复现作者在 A100 上记录的 LAFAN1 与 BONES 峰值分别约 20.9、33.7 GB，见[实验记录](https://github.com/Camtrixxx/SuperMimic/blob/main/docs/repro/PROGRESS.md)。L40 需要独立测量。作者仓库[一个较早版本](https://github.com/HybridRobotics/supermimic/commit/726b481b4e679ab0e1fccdf82e791962d5157f13)的全量 GenCoord 峰值达 64,056 MiB，显存需求与代码版本、数据量和批量相关。
 - 56 核、480 GiB 内存的主机可把 BONES 解压与转换放到内存临时盘，50 GB 数据盘保留打包结果与快照。开工前分别用 `df -h / /dev/shm .` 检查各个文件系统的余量，并确认容器的可用内存。
 
 ## 准备环境和动作
@@ -106,10 +106,10 @@ python fetch_bones.py --verify-only
 
 为保持 40,000 与 60,000 轮的可比性，建议全程使用同一份 BONES-SEED、相同卡数、每卡环境数和超参数。默认保留论文 250,000 轮余弦学习率曲线的前 60,000 轮，不压缩衰减周期。原有 LAFAN1 预检保留，不追加独立训练任务。单独的 `smoke` 使用不同数据与缓存，无法充当这条轨迹的第一个断点。
 
-已确认起始规模为**每卡 2,048 个并行环境**，与启动器的 `ENVS=2048` 默认值一致。下例建议使用双卡，合计 4,096 个环境。卡数尚未确定，当前暂不开训。示例仅限明确授权后执行。
+正式任务使用 **4 张 L40 × 每卡 2,048 个环境，共 8,192 个环境**。`bash g1.sh config` 使用与训练相同的参数数组和上游解析器核对配置，不启动训练。下例是单次授权命令。启动前检查已有进程和日志，禁止将它设置为开机任务或重复执行。
 
 ```bash
-SM_TRAIN_APPROVAL='开始训练' BONES=1 GPUS=0,1 ENVS=2048 SOLVER_ITERS=20 LAST=60000 bash g1.sh train
+SM_TRAIN_APPROVAL='开始训练' BONES=1 GPUS=0,1,2,3 ENVS=2048 SOLVER_ITERS=20 LAST=60000 bash g1.sh train
 ```
 
 四个节点均保存模型快照、完整状态和[录像](docs/录像.md)。完整状态滚动保留最近两代，四个模型快照单独保留。大库在前两个节点默认抽样 64 段，后两个节点全量无扰动评测。每 4,000 轮的常规评测和录像保留，重合节点只触发一次。只用通过训练库指纹核验的全量无扰动结果选优。
