@@ -29,6 +29,18 @@ class EvaluationTests(unittest.TestCase):
         lib = ev.Library(self.root)
         self.assertEqual(lib.indices(0), [1, 0])
         self.assertEqual(lib.indices(1), [0])
+        self.assertEqual(lib.indices(1, "b"), [1])
+        before = lib.motion_sha256()
+        if importlib.util.find_spec("torch"):
+            import torch
+            from reliability import motion_digest
+            tensors = SimpleNamespace(motion_ends=torch.tensor([6, 10]),
+                                      **{k: torch.from_numpy(v) for k,v in fields.items()})
+            self.assertEqual(before, motion_digest(tensors))
+        fields["joint_pos"][0, 0] += 1
+        altered = ev.Library(self.root)
+        altered.fields["joint_pos"] = fields["joint_pos"]
+        self.assertNotEqual(before, altered.motion_sha256())
         self.assertEqual(lib.clip(1)["joint_pos"][:, 0].tolist(), [6, 7, 8, 9])
         np.savez(self.root / "b.npz", joint_names=names, fps=50., **lib.clip(1))
         (self.root / "test.txt").write_text("b.npz\n", encoding="utf-8")

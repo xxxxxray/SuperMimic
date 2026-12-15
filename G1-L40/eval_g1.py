@@ -120,13 +120,43 @@ class Library:
             raise ValueError(f"Invalid root quaternion in {self.names[i]}")
         return data
 
-    def indices(self, limit):
+    def indices(self, limit, first=None):
         ids = np.arange(len(self.names))
         if limit and limit < len(ids):
             ids = np.linspace(0, len(ids) - 1, limit, dtype=np.int64)
         if self.packed:
             ids = ids[np.argsort(self.lengths[ids], kind="stable")]
-        return ids.tolist()
+        result = ids.tolist()
+        if first is not None:
+            chosen = self.names.index(first)
+            if chosen in result:
+                result.remove(chosen)
+            else:
+                result.pop()
+            result.insert(0, chosen)
+        return result
+
+    def motion_sha256(self):
+        """Match the actual ordered, typed simulation tensors in reliability._fingerprint."""
+        h = hashlib.sha256()
+        if self.packed:
+            ends = self.offsets[1:].astype(np.int64, copy=False)
+        else:
+            ends = np.cumsum([len(self.clip(i)["joint_pos"]) for i in range(len(self.names))],
+                             dtype=np.int64)
+        h.update(f"('motion_ends', {tuple(ends.shape)}, torch.int64)".encode())
+        h.update(ends.data)
+        for k in ("root_pos_w", "root_quat_w", "root_lin_vel_w", "root_ang_vel_w",
+                  "joint_pos", "joint_vel"):
+            shape = (int(ends[-1]), WIDTHS[k])
+            h.update(f"('{k}', {shape}, torch.float32)".encode())
+            if self.packed:
+                for i in range(0, shape[0], 131072):
+                    h.update(np.ascontiguousarray(self.fields[k][i:i+131072], dtype=np.float32).data)
+            else:
+                for i in range(len(self.names)):
+                    h.update(np.ascontiguousarray(self.clip(i)[k], dtype=np.float32).data)
+        return h.hexdigest()
 
 
 def check_split(split, limit, names, training):
@@ -396,11 +426,7 @@ def evaluate(args):
         if args.train_motion_file:
             training = training_library(config, args.train_motion_file, args.motion_file, lib)
         check_split(args.split, args.limit, lib.names, training.names if training else None)
-        ids = lib.indices(args.limit)
-        if args.clip:
-            first = lib.names.index(args.clip)
-            ids.remove(first)
-            ids.insert(0, first)
+        ids = lib.indices(args.limit, args.clip)
         if args.max_envs <= 0 or args.video_seconds <= 0 or not 0 < args.push_speed <= 4:
             raise ValueError("Check --max-envs, --video-seconds and --push-speed (0,4]")
         batch_size = min(len(ids), args.max_envs)
@@ -410,6 +436,11 @@ def evaluate(args):
         np.savez(seed, joint_names=lib.joints, fps=[50.], **lib.clip(ids[0]))
         os.environ.setdefault("MUJOCO_GL", "disable")
         import torch
+        if training is not None:
+            expected = torch.load(folder / "snapshot.pt", map_location="cpu",
+                                  weights_only=True).get("motion_sha256")
+            if not expected or expected != training.motion_sha256():
+                raise ValueError("训练库与快照记录的有序张量 SHA-256 不一致，拒绝选优或标记未见集")
         from mjlab.envs import ManagerBasedRlEnv
         from mjlab.rl import RslRlVecEnvWrapper
         from mjlab.utils.torch import configure_torch_backends
