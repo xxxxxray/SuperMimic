@@ -97,6 +97,74 @@ class FullAuditTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "129543"):
             audit.audit(self.run)
 
+    def make_review(self, change=None, *, duplicate=False, truncate=False):
+        path = self.run / "review.csv"
+        rows = [
+            dict(clip="walk_2", frames=12, no_foot_contact=False, speed_over_40=True,
+                 contact_frames=9, max_speed_rad_s=41),
+            dict(clip="动作,甲", frames=12, no_foot_contact=True, speed_over_40=True,
+                 contact_frames=0, max_speed_rad_s=43),
+            dict(clip="walk_1", frames=12, no_foot_contact=True, speed_over_40=False,
+                 contact_frames=0, max_speed_rad_s=40),
+        ]
+        if change:
+            rows[0].update(change)
+        if duplicate:
+            rows.append(rows[0])
+        if truncate:
+            rows.pop()
+        with path.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
+            writer.writeheader()
+            writer.writerows(rows)
+        return path
+
+    @patch.object(audit, "EXPECTED_CLIPS", 4)
+    @patch.object(audit, "REVIEW_COUNTS", dict(no_foot_contact=2, speed_over_40=2, union=3))
+    def test_review_partition_and_unchanged_standard(self):
+        review = self.make_review()
+        baseline = audit.audit(self.run, self.run / "original")
+        with patch("sys.argv", ["audit", str(self.run), "--review-csv", str(review)]), \
+                redirect_stdout(io.StringIO()):
+            audit.main()
+        result = read(self.run / "full-audit.json")
+        self.assertEqual(result["review_csv_sha256"], hashlib.sha256(review.read_bytes()).hexdigest())
+        self.assertEqual(result["review_overlap"], 1)
+        self.assertEqual(result["best_step"], baseline["best_step"])
+        self.assertEqual(result["comparisons"], baseline["comparisons"])
+        for step, item in result["candidates"].items():
+            groups = item.pop("review_groups")
+            self.assertEqual(item, baseline["candidates"][step])
+            self.assertEqual((self.run / item["failures_csv"]).read_bytes(),
+                             (self.run / "original" / item["failures_csv"]).read_bytes())
+            self.assertEqual({key: g["clips"] for key, g in groups.items()},
+                             dict(no_foot_contact=2, speed_over_40=2, union=3, complement=1))
+            self.assertEqual(groups["union"]["failed"] + groups["complement"]["failed"], item["failed"])
+            self.assertEqual(groups["no_foot_contact"]["failed"], int(step == "28000"))
+            self.assertEqual(groups["speed_over_40"]["failed"], int(step in ("32000", "40000")))
+            self.assertAlmostEqual(groups["union"]["normalized_return"], .8 if step == "60000" else 1.4 / 3)
+            self.assertAlmostEqual(groups["union"]["body_pos"], .05)
+            self.assertAlmostEqual(groups["complement"]["joint_pos"], .6)
+
+    @patch.object(audit, "EXPECTED_CLIPS", 4)
+    @patch.object(audit, "REVIEW_COUNTS", dict(no_foot_contact=2, speed_over_40=2, union=3))
+    def test_reject_invalid_review(self):
+        for change in (dict(clip="other"), dict(frames=13), dict(frames="12.0"),
+                       dict(no_foot_contact="false"), dict(speed_over_40=1), dict(speed_over_40=""),
+                       dict(contact_frames=0), dict(max_speed_rad_s=40), dict(max_speed_rad_s="nan"),
+                       dict(speed_over_40=False, max_speed_rad_s=40)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                audit.audit(self.run, review_csv=self.make_review(change))
+        for options in [dict(duplicate=True), dict(truncate=True)]:
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                audit.audit(self.run, review_csv=self.make_review(**options))
+        review = self.make_review()
+        for header in ["clip,frames,no_foot_contact", "clip,clip,frames,no_foot_contact,speed_over_40"]:
+            review.write_text(header + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "表头"):
+                audit.audit(self.run, review_csv=review)
+        self.assertFalse(list(self.run.glob("full-*")))
+
     @patch.object(audit, "EXPECTED_CLIPS", 4)
     def test_invalid_summary(self):
         path = self.folders[40000] / "summary.json"
