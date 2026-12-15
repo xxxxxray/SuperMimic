@@ -273,6 +273,36 @@ def models(a):
             f'快照 SHA-256　{winner["snapshot_sha256"]}</small></div>')
 
 
+def alternatives(a):
+    """将回报峰值和按成功率选优的结论分别呈现。"""
+    if not a.winner:
+        return ""
+    peak = max(a.full.values(), key=lambda row: row["normalized_return"])
+    note = (f'四个候选中最高全量回报为 {peak["normalized_return"]:.6f}，'
+            f'来自第 {peak["step"]:,} 轮，失败 {peak["failed"]:,} 段。')
+    links = []
+    if peak is not a.winner:
+        note += f'按成功率优先的规则，正式入选第 {a.winner["step"]:,} 轮。'
+    for row, label in ((a.winner, "入选模型"), (peak, "最高回报")):
+        if row is peak and label == "最高回报" and peak is a.winner:
+            continue
+        name = f'G1-{row["step"]}-推理包.zip'
+        folder = evaluation(row)
+        if a.url(name) and a.url(name + ".sha256") and a.url(folder + "/export/contract.json"):
+            contract = read(a.root / folder / "export/contract.json")
+            if (contract.get("evaluation_id") == row["evaluation_id"]
+                    and contract.get("snapshot_sha256") == row["snapshot_sha256"]
+                    and digest(a.root / name) == (a.root / (name + ".sha256")).read_text("utf8").strip()):
+                links.append(a.link(name, f'{label} · {row["step"]:,} 轮推理包'))
+                if row is not a.winner and a.url(folder + "/replay.mp4"):
+                    links.append(a.link(folder + "/replay.mp4", "播放最高回报模型的原生回放"))
+    for rel, title in (("full-40000-60000.csv", "40,000 与 60,000 轮失败变化"),
+                       ("full-audit.json", "四轮统计明细")):
+        if a.url(rel):
+            links.append(a.link(rel, title))
+    return f'<p>{note}</p><div class="links">{"".join(links)}</div>'
+
+
 def full_table(a):
     rows = []
     for n in FULL:
@@ -504,7 +534,7 @@ def render(root):
 <section id="full"><h2><span>02</span>全量覆盖与模型选择</h2>
 <p>每次全量评测覆盖 129,543 段训练动作。每段从首帧开始，只计第一次尝试。回报按完整动作的最高可得奖励归一化，
 再对各段等权平均。论文使用 129,514 段，两个集合相差 29 段，失败数只宜作参考。</p>
-{models(a)}{full_table(a)}
+{models(a)}{alternatives(a)}{full_table(a)}
 <p>四份无扰动全量结果按成功率、回报从高到低排序，再按身体与关节误差从低到高打破平局。
 报告同时核对训练库检查标志、同轮模型指纹、最佳索引与实际入选快照。</p></section>
 <section id="video"><h2><span>03</span>四个里程碑的固定动作对照</h2>

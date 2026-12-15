@@ -139,6 +139,22 @@ class OfflineReportTests(unittest.TestCase):
         (folder / "snapshot.pt").write_bytes(b"damaged")
         self.assertIn("全量选优待核验", report.render(self.root))
 
+    def test_distinct_return_leader_and_packages(self):
+        self.all_full()
+        other = self.add(32000, "full", score=.96)
+        other.update(failed=2, success_rate=1-2/129543)
+        folder = self.root / report.evaluation(other)
+        write(folder / "summary.json", other)
+        write(folder / "export/contract.json", other)
+        bundle = self.root / "G1-32000-推理包.zip"
+        bundle.write_bytes(b"package")
+        (self.root / (bundle.name + ".sha256")).write_text(checksum(b"package"), encoding="utf8")
+        html = report.render(self.root)
+        self.assertIn("正式入选第 28,000 轮", html)
+        self.assertIn("最高回报 · 32,000 轮推理包", html)
+        bundle.write_bytes(b"changed")
+        self.assertNotIn("32,000 轮推理包", report.render(self.root))
+
     def test_mixed_sample_fingerprints_rejected(self):
         row = self.add(10000)
         write(self.root / report.evaluation(row) / "summary.json", dict(row, dataset_sha256="9"*64))
