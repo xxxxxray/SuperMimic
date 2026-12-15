@@ -27,6 +27,7 @@ TASK = "SuperMimic-GenCoord-G1"
 WIDTHS = dict(joint_pos=29, joint_vel=29, root_pos_w=3, root_quat_w=4,
               root_lin_vel_w=3, root_ang_vel_w=3)
 SNAPSHOT = re.compile(r"it(\d+)\.pt")
+VIDEO_LABELS = {"walk": "行走", "run": "跑步", "jump": "跳跃", "dance": "舞蹈"}
 
 
 def read_json(path):
@@ -346,10 +347,24 @@ class WorldModelMetric:
         totals[:, 1] += valid
 
 
-def rollout(env, actor, command, clips, labels, args, folder, step, wm, wm_cfg):
+def actor_action(actor, history, goal):
+    from supermimic.tasks.task_spec import build_actor_obs_td
+    return actor(build_actor_obs_td({"motion": goal}, history))
+
+
+def policy_step(actor, obs, history):
     import torch
     from supermimic.representations import extract_actor_goal
-    from supermimic.tasks.task_spec import build_actor_obs_td
+
+    sensor = obs["actor"]
+    history = (sensor[:, None].repeat(1, actor.history_length, 1)
+               if history is None else torch.cat((history[:, 1:], sensor[:, None]), 1))
+    goal = extract_actor_goal(obs["goal"])
+    return history, goal, actor_action(actor, history, goal)
+
+
+def rollout(env, actor, command, clips, labels, args, folder, step, wm, wm_cfg):
+    import torch
 
     uw, size = env.unwrapped, env.num_envs
     lengths = install_batch(command, clips, labels, size)
@@ -382,11 +397,7 @@ def rollout(env, actor, command, clips, labels, args, folder, step, wm, wm_cfg):
     uw.metrics_manager.compute = before_reset
     try:
         for t in range(int(lengths.max())):
-            sensor = obs["actor"]
-            history = (sensor[:, None].repeat(1, actor.history_length, 1)
-                       if history is None else torch.cat((history[:, 1:], sensor[:, None]), 1))
-            goal = extract_actor_goal(obs["goal"])
-            action = actor(build_actor_obs_td({"motion": goal}, history))
+            history, goal, action = policy_step(actor, obs, history)
             metric.record(obs["full_state"], action, pushed)
             if t == 0 and folder:
                 save_reference(folder, env, command, clips[0], labels[0], obs, goal, action)
@@ -437,10 +448,115 @@ def reference_poses(model, names, clip, count, origin):
     return result
 
 
-def write_trace(path, poses, name, step, reference):
+def write_trace(path, poses, name, step, reference, reset=None, **extra):
     np.savez_compressed(path, qpos=np.asarray(poses, dtype=np.float32), robot="G1", fps=50.,
-                        reset=np.zeros(len(poses), bool), steps=np.full(len(poses), step, np.int64),
-                        motion_name=name, kind="eval", reference_qpos=reference)
+                        reset=np.zeros(len(poses), bool) if reset is None else reset,
+                        steps=np.full(len(poses), step, np.int64),
+                        motion_name=name, kind="eval", reference_qpos=reference, **extra)
+
+
+def video_plan(lib, path, seconds):
+    names = read_json(path)
+    if (not isinstance(names, dict) or set(names) != set(VIDEO_LABELS)
+            or not all(isinstance(v, str) and v for v in names.values())
+            or len(set(names.values())) != 4 or not 10 <= seconds <= 20):
+        raise ValueError("固定录像需要四个不同的动作和 10 至 20 秒的总时长")
+    # Align all cuts with 25 fps output frames, including odd durations.
+    edges = np.rint(np.linspace(0, 25 * seconds, 5)).astype(int) * 2
+    plan = []
+    for key, count in zip(VIDEO_LABELS, np.diff(edges), strict=True):
+        name = names[key]
+        clip = lib.clip(lib.names.index(name))
+        if len(clip["joint_pos"]) <= count:
+            raise ValueError(f"固定录像动作过短，无法展示 {count} 步: {name}")
+        plan.append((key, name, clip, int(count)))
+    return plan
+
+
+def write_suite(folder, step, plan, traces, joints):
+    poses, refs, names, reset, frozen, segments = [], [], [], [], [], []
+    for (key, name, clip, count), (actual, target, failed) in zip(plan, traces, strict=True):
+        n = len(actual)
+        if n < 1 or n > count or (n < count and not failed) or n != len(target):
+            raise ValueError("固定录像轨迹缺失或与参考帧错位")
+        # Hold both final poses after a fall. Never substitute a reset or a new attempt.
+        pick = np.minimum(np.arange(count), n - 1)
+        poses.append(actual[pick])
+        refs.append(target[pick])
+        label = VIDEO_LABELS[key] + "  " + name
+        names.extend([label] * n + ["失败定格 / STOP  " + label] * (count - n))
+        segments.append(dict(category=key, clip=name, clip_sha256=clip_digest(clip),
+                             start_frame=len(reset), frames=count, simulated_steps=n,
+                             failed=failed, frozen_frames=count - n))
+        reset.extend([bool(reset)] + [False] * (count - 1))
+        frozen.extend([False] * n + [True] * (count - n))
+    spec = [joints, [(s["category"], s["clip"], s["clip_sha256"], s["frames"]) for s in segments]]
+    digest = hashlib.sha256(json.dumps(spec).encode()).hexdigest()
+    write_trace(folder / "clip.npz", np.concatenate(poses), names, step, np.concatenate(refs),
+                reset=np.asarray(reset), frozen=np.asarray(frozen))
+    write_json(folder / "video_suite.json", dict(step=step, fps=50, mode="clean",
+                                                 suite_sha256=digest, segments=segments))
+    return digest
+
+
+def record_suite(env, actor, cmd, plan, folder, step):
+    """Separate from scoring. Save only the first attempt, before automatic resets."""
+    import torch
+
+    uw, size = env.unwrapped, env.num_envs
+    traces = []
+    for lo in range(0, len(plan), size):
+        batch = plan[lo:lo + size]
+        install_batch(cmd, [b[2] for b in batch], [b[1] for b in batch], size)
+        obs, _ = env.reset()
+        history = None
+        frames, ends = [], []
+        prior = uw.metrics_manager.compute
+
+        def capture():
+            prior()
+            frames.append(uw.sim.data.qpos[:len(batch)].clone())
+
+        uw.metrics_manager.compute = capture
+        try:
+            for t in range(max(b[3] for b in batch)):
+                history, goal, action = policy_step(actor, obs, history)
+                if lo == t == 0:
+                    save_reference(folder, env, cmd, batch[0][2], batch[0][1], obs, goal, action)
+                obs, _, done, _ = env.step(action)
+                ends.append(done[:len(batch)].bool().clone())
+        finally:
+            uw.metrics_manager.compute = prior
+        qpos = torch.stack(frames).cpu().numpy()
+        done = torch.stack(ends).cpu().numpy()
+        origins = uw.scene.env_origins[:len(batch)].cpu().numpy()
+        for i, (_, _, clip, count) in enumerate(batch):
+            stop = np.flatnonzero(done[:count, i])
+            n = int(stop[0]) + 1 if len(stop) else count
+            ref = reference_poses(uw.sim.mj_model, cmd.motion.fk.joint_names, clip, n, origins[i])
+            traces.append((qpos[:n, i], ref, bool(len(stop) and n < len(clip["joint_pos"]) - 1)))
+    return write_suite(folder, step, plan, traces, list(cmd.motion.fk.joint_names))
+
+
+def configure_solver(cfg, config):
+    value = config.get("local", {}).get("solver_iterations")
+    if value is None:
+        value = config.get("env_cfg", {}).get("sim", {}).get("mujoco", {}).get("iterations")
+    if value is not None:
+        if type(value) is not int or value < 1:
+            raise ValueError("无效的求解器迭代上限")
+        cfg.sim.mujoco.iterations = value
+    return cfg.sim.mujoco.iterations
+
+
+def limit_cuda(torch, device):
+    value = os.getenv("EVAL_CUDA_FRACTION")
+    if value and torch.device(device).type == "cuda":
+        fraction = float(value)
+        if not 0 < fraction <= 1:
+            raise ValueError("EVAL_CUDA_FRACTION must be in (0, 1]")
+        torch.cuda.set_per_process_memory_fraction(fraction, device=device)
+        return fraction
 
 
 def render(folder, stem):
@@ -470,6 +586,11 @@ def evaluate(args):
             training = training_library(config, args.train_motion_file, args.motion_file, lib)
         check_split(args.split, args.limit, lib.names, training.names if training else None)
         ids = lib.indices(args.limit, args.clip)
+        plan = None
+        if getattr(args, "video_suite", None):
+            if args.clip or args.mode != "clean":
+                raise ValueError("--video-suite requires clean mode without --clip")
+            plan = video_plan(lib, args.video_suite, args.video_seconds)
         if args.max_envs <= 0 or args.video_seconds <= 0 or not 0 < args.push_speed <= 4:
             raise ValueError("Check --max-envs, --video-seconds and --push-speed (0,4]")
         batch_size = min(len(ids), args.max_envs)
@@ -479,6 +600,7 @@ def evaluate(args):
         np.savez(seed, joint_names=lib.joints, fps=[50.], **lib.clip(ids[0]))
         os.environ.setdefault("MUJOCO_GL", "disable")
         import torch
+        fraction = limit_cuda(torch, args.device)
         state = torch.load(folder / "snapshot.pt", map_location="cpu", weights_only=True)
         if training is not None:
             expected = state.get("motion_sha256")
@@ -495,6 +617,7 @@ def evaluate(args):
         torch.manual_seed(0)
         np.random.seed(0)
         cfg = _eval_env_cfg(TASK, [str(seed)])
+        iterations = configure_solver(cfg, config)
         cfg.seed = 0
         cfg.scene.num_envs = batch_size
         runner_cfg = load_runner_cfg(config)
@@ -502,6 +625,8 @@ def evaluate(args):
         env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device=args.device))
         rows, digests = [], {}
         try:
+            if env.unwrapped.sim.mj_model.opt.iterations != iterations:
+                raise RuntimeError("评测求解器迭代上限与运行配置不一致")
             wm = build_world_model(runner_cfg, env, args.device)
             wm.load_bundle(state["world_model"])
             del state
@@ -516,8 +641,10 @@ def evaluate(args):
                     for name, clip in zip(labels, clips, strict=True):
                         digests[name] = clip_digest(clip)
                     rows.extend(rollout(env, actor, cmd, clips, labels, args,
-                                        None if lo else folder, step, wm, runner_cfg.wm))
+                                        None if lo or plan else folder, step, wm, runner_cfg.wm))
                     print(f"[eval] {len(rows)}/{len(ids)} clips", flush=True)
+                if plan:
+                    suite_digest = record_suite(env, actor, cmd, plan, folder, step)
         finally:
             env.close()
         if training and training is not lib and args.split != "sample":
@@ -533,14 +660,18 @@ def evaluate(args):
         summary = dict(evaluation_id=evaluation_id, robot="G1", step=step, snapshot=source.name,
                        snapshot_sha256=checksum(folder / "snapshot.pt"), split=args.split,
                        mode=args.mode, training_list_checked=training is not None,
+                       solver_iterations=iterations, cuda_memory_fraction=fraction,
                        dataset_sha256=fingerprint.hexdigest(), motion_name=rows[0]["clip"],
                        pushed=sum(r["pushed"] for r in rows),
                        push_speed=args.push_speed if args.mode == "push" else 0.,
                        **summarize(rows))
+        if plan:
+            summary.update(video_suite_sha256=suite_digest, motion_name="、".join(VIDEO_LABELS.values()),
+                           replay_motion_name=plan[0][1])
         write_json(folder / "per_clip.json", rows)
         final = publish(run, folder, summary)
         print(f"[eval] {final}\n{json.dumps(summary)}", flush=True)
-        if args.video:
+        if args.video or plan:
             render(final, "clip")
 
 
@@ -553,15 +684,48 @@ def result_dir(args):
         indices = list((args.run_dir / "best").glob("*.json"))
         if len(indices) != 1:
             raise ValueError("Need exactly one best result, otherwise select --evaluation PATH")
-        folder = (args.run_dir / "evaluations" / read_json(indices[0])["evaluation_id"]).resolve()
+        index = read_json(indices[0])
+        folder = (args.run_dir / "evaluations" / index["evaluation_id"]).resolve()
     if args.run_dir and folder.parent != (args.run_dir / "evaluations").resolve():
         raise ValueError("Evaluation does not belong to this run")
-    if folder.name != read_json(folder / "summary.json")["evaluation_id"]:
+    summary = read_json(folder / "summary.json")
+    if folder.name != summary["evaluation_id"]:
         raise ValueError("Mismatched result directory")
+    if args.evaluation == "best" and (
+            index != summary or not summary["best"] or summary["split"] != "full"
+            or summary["mode"] != "clean" or not summary["training_list_checked"]):
+        raise ValueError("Best index does not match a verified full clean evaluation")
     return folder
 
 
-def export_graphs(actor, reference, out):
+def export_weights(state, out):
+    """Preserve upstream state_dict layouts and verify every saved tensor on CPU."""
+    import torch
+
+    paths = []
+    for name in ("actor", "critic", "world_model"):
+        part = state.get(name)
+        if not isinstance(part, dict) or not part:
+            raise ValueError(f"Missing snapshot component: {name}")
+        groups = [part]
+        if name == "world_model":
+            groups = [part.get("dynamics"), part.get("sim_context")]
+        for group in groups:
+            if not isinstance(group, dict) or not group:
+                raise ValueError(f"Incomplete snapshot component: {name}")
+            for key, value in group.items():
+                if not torch.is_tensor(value) or not torch.isfinite(value).all():
+                    raise ValueError(f"Invalid tensor: {name}.{key}")
+        path = out / f"{name}.pt"
+        with path.open("xb") as stream:
+            torch.save(part, stream)
+        restored = torch.load(path, map_location="cpu", weights_only=True)
+        torch.testing.assert_close(restored, part, rtol=0, atol=0)
+        paths.append(path)
+    return paths
+
+
+def export_graphs(actor, reference, out, checks=None):
     import onnx
     import onnxruntime as ort
     import torch
@@ -594,22 +758,33 @@ def export_graphs(actor, reference, out):
         onnx.checker.check_model(str(graph))
         session = ort.InferenceSession(str(graph), providers=["CPUExecutionProvider"])
         restored = torch.jit.load(str(pt), map_location="cpu").eval()
-        largest = 0.
-        for values in (inputs, tuple(x * 0.9 for x in inputs), tuple(torch.zeros_like(x) for x in inputs)):
-            target = model(*values).numpy()
+        errors = {"torchscript": 0., "onnxruntime": 0.}
+        ramp = torch.linspace(.8, 1., actor.history_length).view(1, -1, 1)
+        cases = (inputs, tuple(x * .9 for x in inputs), tuple(torch.zeros_like(x) for x in inputs),
+                 (inputs[0] * ramp, inputs[1]))
+        for values in cases:
+            target = actor_action(actor, *values).numpy()
+            if target.shape != (1, 29) or not np.isfinite(target).all():
+                raise ValueError("Invalid policy reference output")
             if values is inputs:
                 # GPU TF32 vs full precision CPU can differ slightly.
                 np.testing.assert_allclose(target[0], reference["action"], atol=0.02, rtol=0.02)
+                if checks is not None:
+                    checks["first_action_max_abs"] = float(np.max(np.abs(target[0] - reference["action"])))
             ort_action = session.run(None, {"history": values[0].numpy(), "goal": values[1].numpy()})[0]
-            for actual in (restored(*values).numpy(), ort_action):
-                if not np.isfinite(actual).all():
-                    raise ValueError("Non-finite policy output")
+            for key, actual in zip(errors, (restored(*values).numpy(), ort_action), strict=True):
+                if actual.shape != target.shape or not np.isfinite(actual).all():
+                    raise ValueError("Invalid exported policy output")
                 np.testing.assert_allclose(actual, target, atol=1e-4, rtol=1e-4)
-                largest = max(largest, float(np.max(np.abs(actual - target))))
-    return largest
+                errors[key] = max(errors[key], float(np.max(np.abs(actual - target))))
+    if checks is not None:
+        checks.update(max_abs_vs_actor=errors, atol=1e-4, rtol=1e-4, cases=len(cases))
+    return max(errors.values())
 
 
 def export(args):
+    import torch
+
     folder = result_dir(args)
     summary = read_json(folder / "summary.json")
     checkpoint = folder / "snapshot.pt"
@@ -623,12 +798,16 @@ def export(args):
         pin(checkpoint, tmp / "checked.pt")
         if checksum(tmp / "checked.pt") != summary["snapshot_sha256"]:
             raise ValueError("Refusing to export changed weights")
-        actor = load_actor(read_json(folder / "config.json"), tmp / "checked.pt", summary["step"], "cpu")
+        state = torch.load(tmp / "checked.pt", map_location="cpu", weights_only=True)
+        actor = load_actor(read_json(folder / "config.json"), state, summary["step"], "cpu")
         out = tmp / "export"
         out.mkdir()
+        weights = export_weights(state, out)
+        checks = dict(weights_exact=True)
         with np.load(folder / "reference.npz", allow_pickle=False) as ref:
-            error = export_graphs(actor, ref, out)
+            error = export_graphs(actor, ref, out, checks)
             contract = dict(task=TASK, step=summary["step"], snapshot_sha256=summary["snapshot_sha256"],
+                            evaluation_id=summary["evaluation_id"], verification=checks,
                             joint_names=ref["joint_names"].tolist(), scale=ref["scale"].tolist(),
                             offset=ref["offset"].tolist(), control_hz=50, quaternion="wxyz",
                             history=[1, actor.history_length, 93], goal=[1, 640], action=[1, 29],
@@ -636,8 +815,8 @@ def export(args):
                                          "joint_vel", "previous_raw_action"],
                             goal_frame_stride=5, goal_frames=10, first_target_offset=1,
                             max_abs_export_error=error, sha256={p.name: checksum(p) for p in
-                            (out / "policy.pt", out / "policy.onnx", folder / "reference.npz",
-                             folder / "model.mjb")})
+                            (*weights, out / "policy.pt", out / "policy.onnx", folder / "reference.npz",
+                             folder / "model.mjb", folder / "config.json")})
         write_json(out / "contract.json", contract)
         out.rename(folder / "export")
     print(f"[export] {folder / 'export'} max_abs_error={error:.3g}")
@@ -765,11 +944,12 @@ def main():
     ev.add_argument("--split", choices=("sample", "full", "validation", "unseen"), default="sample")
     ev.add_argument("--limit", type=int, default=0, help="Uniform sample count, 0 means all")
     ev.add_argument("--clip", help="Put the named clip first for video and replay, without .npz")
+    ev.add_argument("--video-suite", type=Path, help="Fixed clean 4-clip video JSON, implies --video")
     ev.add_argument("--max-envs", type=int, default=512)
     ev.add_argument("--device", default="cuda:0")
     ev.add_argument("--mode", choices=("clean", "push"), default="clean")
     ev.add_argument("--push-speed", type=float, default=1.0)
-    ex = sub.add_parser("export", help="Export and verify TorchScript and ONNX")
+    ex = sub.add_parser("export", help="Export and verify weights, TorchScript and ONNX")
     rp = sub.add_parser("replay", help="Closed-loop CPU MuJoCo simulation")
     rp.add_argument("--backend", choices=("onnx", "torch"), default="onnx")
     for p in (ex, rp):

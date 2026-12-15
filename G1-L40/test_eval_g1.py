@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -79,6 +80,117 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(summary["wm_windows"], 4)
         self.assertEqual(summary["wm_mse8"], 2.5)
 
+    def test_solver_and_optional_cuda_limit(self):
+        cfg = SimpleNamespace(sim=SimpleNamespace(mujoco=SimpleNamespace(iterations=5)))
+        self.assertEqual(ev.configure_solver(cfg, {}), 5)
+        cfg_file = {"env_cfg": {"sim": {"mujoco": {"iterations": 10}}}}
+        self.assertEqual(ev.configure_solver(cfg, cfg_file), 10)
+        cfg_file["local"] = {"solver_iterations": 20}
+        self.assertEqual(ev.configure_solver(cfg, cfg_file), 20)
+        self.assertEqual(cfg.sim.mujoco.iterations, 20)
+        fake = SimpleNamespace(device=lambda d: SimpleNamespace(type=d.split(":")[0]), cuda=Mock())
+        with patch.dict(ev.os.environ, EVAL_CUDA_FRACTION="0.10"):
+            self.assertIsNone(ev.limit_cuda(fake, "cpu"))
+            self.assertEqual(ev.limit_cuda(fake, "cuda:0"), .1)
+            fake.cuda.set_per_process_memory_fraction.assert_called_once_with(.1, device="cuda:0")
+        with patch.dict(ev.os.environ, EVAL_CUDA_FRACTION="1.1"):
+            with self.assertRaises(ValueError):
+                ev.limit_cuda(fake, "cuda:0")
+
+    def test_fixed_suite_across_stages(self):
+        spec = Path(__file__).with_name("video_suite_g1.json")
+        names = list(reversed(ev.read_json(spec).values()))
+        data = {k: np.zeros((251, w), np.float32) for k, w in ev.WIDTHS.items()}
+        data["root_quat_w"][:, 0] = 1
+        lib = SimpleNamespace(names=names, clip=lambda i: data)
+        for duration in range(10, 21):
+            plan = ev.video_plan(lib, spec, duration)
+            self.assertEqual(sum(s[3] for s in plan), 50 * duration)
+            self.assertTrue(all(s[3] % 2 == 0 for s in plan))
+        with self.assertRaises(ValueError):
+            ev.video_plan(lib, spec, 9)
+        plan = ev.video_plan(lib, spec, 16)
+        self.assertEqual([s[0] for s in plan], ["walk", "run", "jump", "dance"])
+        digest = None
+        for step in (1000, 10000):
+            out = self.root / str(step)
+            out.mkdir()
+            actual = np.arange(200 * 36).reshape(200, 36)
+            traces = [(actual, actual + 1, False)] * 4
+            if step == 1000:
+                traces[0] = (actual[:5], actual[:5] + 1, True)
+            current = ev.write_suite(out, step, plan, traces, ["j"])
+            self.assertEqual(digest or current, current)
+            digest = current
+            with np.load(out / "clip.npz", allow_pickle=False) as trace:
+                self.assertEqual(trace["kind"].item(), "eval")
+                self.assertEqual(trace["qpos"].shape, (800, 36))
+                np.testing.assert_equal(trace["reference_qpos"], trace["qpos"] + 1)
+                np.testing.assert_equal(np.flatnonzero(trace["reset"]), [200, 400, 600])
+                self.assertTrue((trace["steps"] == step).all())
+                self.assertEqual(int(trace["frozen"].sum()), 195 if step == 1000 else 0)
+                if step == 1000:
+                    self.assertIn("失败定格", trace["motion_name"][5])
+                    np.testing.assert_equal(trace["qpos"][199], actual[4])
+                    np.testing.assert_equal(trace["qpos"][200], actual[0])
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "torch required")
+    def test_suite_stops_at_reset_and_maps_joints(self):
+        import torch
+        names = [f"j{i}" for i in range(29)]
+        model = SimpleNamespace(nq=36, njnt=30, jnt_qposadr=[0, *range(7, 36)],
+                                joint=lambda i: SimpleNamespace(name="robot/" + names[-i]))
+        qpos = torch.zeros(2, 36)
+        manager = SimpleNamespace(compute=Mock())
+        uw = SimpleNamespace(metrics_manager=manager, scene=SimpleNamespace(env_origins=torch.zeros(2, 3)),
+                             sim=SimpleNamespace(mj_model=model, data=SimpleNamespace(qpos=qpos)))
+        cmd = SimpleNamespace(device="cpu", motion=SimpleNamespace(fk=SimpleNamespace(joint_names=names)))
+        clip = {key: np.zeros((8, w), np.float32) for key, w in ev.WIDTHS.items()}
+        clip["root_quat_w"][:, 0] = 1
+        clip["joint_pos"][:, 0] = np.arange(8)
+        plan = [(key, key, clip, 4) for key in ev.VIDEO_LABELS]
+
+        def reset():
+            qpos.zero_()
+            return {}, {}
+
+        def advance(_):
+            qpos.add_(1)
+            manager.compute()
+            done = qpos[:, 0].eq(2)
+            done[1] = False
+            qpos[done] = -100
+            return {}, None, done, {}
+
+        env = SimpleNamespace(num_envs=2, unwrapped=uw, reset=reset, step=advance)
+        with (torch.inference_mode(), patch.object(ev, "save_reference") as save,
+              patch.object(ev, "policy_step", return_value=(None, None, None))):
+            ev.record_suite(env, None, cmd, plan, self.root, 1000)
+        save.assert_called_once()
+        self.assertEqual(manager.compute.call_count, 8)
+        with np.load(self.root / "clip.npz", allow_pickle=False) as z:
+            expected = [1, 2, 2, 2, 1, 2, 3, 4] * 2
+            np.testing.assert_equal(z["qpos"][:, 0], expected)
+            np.testing.assert_equal(z["reference_qpos"][:, -1], expected)
+            np.testing.assert_equal(z["reference_qpos"][:, 7], 0)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "torch required")
+    def test_verified_weight_files(self):
+        import torch
+        state = dict(actor={"a": torch.ones(3)}, critic={"c": torch.arange(5)},
+                     world_model={"dynamics": {"x": torch.zeros(3)},
+                                  "sim_context": {"mean": torch.ones(1)}})
+        for bad in (None, {"broken": torch.tensor(float("inf"))}):
+            with self.subTest(bad=bad), TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+                ev.export_weights(dict(state, critic=bad), Path(tmp))
+        paths = ev.export_weights(state, self.root)
+        self.assertEqual({p.stem for p in paths}, set(state))
+        for path in paths:
+            restored = torch.load(path, map_location="cpu", weights_only=True)
+            torch.testing.assert_close(restored, state[path.stem], atol=0, rtol=0)
+        with self.assertRaises(FileExistsError):
+            ev.export_weights(state, self.root)
+
     @unittest.skipUnless(importlib.util.find_spec("torch"), "torch required")
     def test_wm_eight_transitions(self):
         import torch
@@ -125,7 +237,7 @@ class EvaluationTests(unittest.TestCase):
         import torch
         from torch import nn
 
-        # Fixed functions, no checkpoints, optimizer, environment or data collection.
+        # Fixed functions and inert tensors only. No optimizer, simulation or training.
         class Encoder(nn.Module):
             def forward(self, x):
                 return x[:, :32]
@@ -138,13 +250,42 @@ class EvaluationTests(unittest.TestCase):
                                 goal_normalizers={"motion": nn.Identity()},
                                 encoders={"motion": Encoder()}, decoder=Decoder())
         ref = dict(sensor=np.ones(93, np.float32), goal=np.zeros(640, np.float32),
-                   action=np.ones(29, np.float32))
-        with torch.inference_mode():
-            self.assertLess(ev.export_graphs(actor, ref, self.root), 1e-4)
+                   action=np.ones(29, np.float32), joint_names=[f"j{i}" for i in range(29)],
+                   scale=np.ones(29), offset=np.zeros(29))
+        (self.root / "evaluations").mkdir()
+        folder = self.root / "test"
+        folder.mkdir()
+        np.savez(folder / "reference.npz", **ref)
+        ev.write_json(folder / "config.json", {})
+        (folder / "model.mjb").write_bytes(b"fixture")
+        data = {"x": torch.ones(1)}
+        torch.save(dict(actor=data, critic=data, world_model=dict(dynamics=data, sim_context=data)),
+                   folder / "snapshot.pt")
+        summary = dict(mode="clean", split="full", training_list_checked=True, step=40000,
+                       evaluation_id="test", dataset_sha256="a"*64,
+                       snapshot_sha256=ev.checksum(folder / "snapshot.pt"))
+        folder = ev.publish(self.root, folder, summary)
+        args = SimpleNamespace(run_dir=self.root, evaluation="best")
+
+        def fixed_action(_, history, goal):
+            return history[:, -1, -29:] + torch.tanh(goal[:, :29])
+
+        with (torch.inference_mode(), patch.object(ev, "load_actor", return_value=actor),
+              patch.object(ev, "actor_action", fixed_action), patch.dict(ev.os.environ)):
+            ev.export(args)
+            out = folder / "export"
+            report = ev.read_json(out / "contract.json")
+            self.assertLess(report["max_abs_export_error"], 1e-4)
+            self.assertTrue(report["verification"]["weights_exact"])
+            self.assertEqual(report["verification"]["cases"], 4)
+            for name in ("actor.pt", "critic.pt", "world_model.pt", "policy.pt", "policy.onnx"):
+                self.assertEqual(ev.checksum(out / name), report["sha256"][name])
             for backend in ("onnx", "torch"):
-                fn = ev.native_policy(self.root, backend)
+                fn = ev.native_policy(out, backend)
                 np.testing.assert_allclose(fn(np.ones((1, 10, 93), np.float32),
                                               ref["goal"][None]), ref["action"])
+            with self.assertRaises(FileExistsError):
+                ev.export(args)
 
 
 if __name__ == "__main__":
