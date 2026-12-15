@@ -592,6 +592,23 @@ def _open_run(r):
     return str(run), str(root)
 
 
+def _record_setup(r, run):
+    path = run / "run_config.json"
+    details = _read_json(path)
+    revision = Path(__file__).parent / ".runtime/launcher-revision"
+    details["local"] = dict(
+        num_envs=r.env.num_envs, world_size=r.cfg.world_size, gpus=os.getenv("SM_GPU_LIST"),
+        launcher_sha=revision.read_text().strip() if revision.exists() else None,
+        motion_sha256=r._motion_sha256, solver_iterations=r.env.unwrapped.sim.mj_model.opt.iterations,
+        check_interval=int(os.getenv("CHECK_INTERVAL", "10")),
+        evaluation_gpu=os.getenv("EVAL_GPU"), evaluation_interval=int(os.getenv("EVAL_INTERVAL", "4000")),
+        full_evaluation_interval=int(os.getenv("FULL_EVAL_INTERVAL", "40000")),
+        evaluation_sample=int(os.getenv("EVAL_SAMPLE", "64")), video_first=int(os.getenv("VIDEO_FIRST", "1000")),
+        video_every=int(os.getenv("VIDEO_EVERY", "4000")), video_seconds=int(os.getenv("VIDEO_SECONDS", "10")),
+    )
+    _json(path, details)
+
+
 def _loop(r, run, root, settings):
     from supermimic.runners.supermimic_runner import Ratio, lr_scale, set_lr_scale
 
@@ -604,6 +621,7 @@ def _loop(r, run, root, settings):
     _event(run, rank, "start", state_dir=str(root), resume=os.getenv("RESUME"), **asdict(settings))
     fingerprint = _fingerprint(r)
     r._motion_sha256 = fingerprint["motion_sha256"]
+    _phase(rank, lambda: _record_setup(r, run), main=True)
     resume = os.getenv("RESUME")
     launch = dict(settings=asdict(settings), fingerprint=fingerprint, resume=resume,
                   iterations=cfg.max_iterations, log=cfg.log_interval, save=cfg.save_interval)

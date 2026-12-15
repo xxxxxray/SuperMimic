@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import json
 
 import numpy as np
 import torch
@@ -12,9 +13,75 @@ from tensorboard.backend.event_processing.event_accumulator import EventAccumula
 
 from dashboard import scan
 from monitor import Capture, Monitor
+from assessment import Assessments
 
 
 class MonitorTests(unittest.TestCase):
+    def test_independent_reports_and_progress(self):
+        with TemporaryDirectory() as tmp, patch("monitor.resources_g1.sample", return_value={"gpu3_util": 25}):
+            folder = Path(tmp)
+            mon = Monitor(folder, "G1", SummaryWriter(tmp), last=99, world_size=4)
+            for i in (1, 2):
+                target = folder/"evaluations"/f"it{i}"
+                target.mkdir(parents=True)
+                data = dict(step=i, dataset_sha256="demo", split="sample", mode="clean",
+                            normalized_return=1-i/10, success_rate=.5, failed=5,
+                            body_pos=.01, joint_pos=.03)
+                (target/"summary.json").write_text(json.dumps(data))
+            mon.write({"Perf/actor_lr":.0002, "Policy/loss":-.2}, 10, 1.)
+            mon.write({"Loss/wm_grad_norm":1.2}, 99, 2.)
+            mon.close()
+            logs = [json.loads(x) for x in (folder/"metrics.jsonl").read_text().splitlines()]
+            self.assertEqual(logs[0]["gpu3_util"], 25)
+            self.assertEqual(logs[0]["policy_loss"], -.2)
+            self.assertEqual(logs[1]["progress"], 100)
+            self.assertEqual(logs[1]["eta_s"], 0)
+            event = EventAccumulator(tmp).Reload()
+            self.assertEqual(len(event.Scalars("评测/抽样/无扰动/成功率百分比")), 2)
+            self.assertIn("警报/回报下降/text_summary", event.Tags()["tensors"])
+
+    def test_evaluation_schedule_without_processes(self):
+        with TemporaryDirectory() as tmp, patch.dict("os.environ", EVAL_GPU="3", MOTION="demo",
+                WORLD_SIZE="4", EVAL_INTERVAL="4000", FULL_EVAL_INTERVAL="40000"), \
+                patch("assessment.subprocess.Popen") as proc:
+            proc.return_value.poll.return_value = 0
+            proc.return_value.wait.return_value = 0
+            ev = Assessments(319999, 129543)
+            for step in (1000, 4000, 40000, 319999):
+                ev.on_snapshot(Path(tmp), Path(f"it{step:07d}.pt"), step)
+            self.assertEqual(proc.call_count, 2)
+            ev.finish(True)
+            calls = proc.call_args_list
+            self.assertEqual(len(calls), 3)
+            self.assertIn("sample", calls[0].args[0])
+            self.assertNotIn("WORLD_SIZE", calls[0].kwargs["env"])
+            for call in calls[1:]:
+                self.assertIn("full", call.args[0])
+                self.assertIn("--train-motion-file", call.args[0])
+
+    def test_paired_reference(self):
+        model = SimpleNamespace(njnt=30, jnt_qposadr=[0]+list(range(7,36)),
+                                joint=lambda i: SimpleNamespace(name=f"robot/j{i}"))
+        env = SimpleNamespace(sim=SimpleNamespace(mj_model=model, data=SimpleNamespace(
+            qpos=torch.zeros((2,36)))), reset_buf=torch.tensor([False,False]),
+            scene=SimpleNamespace(env_origins=torch.ones((2,3))))
+        motion = SimpleNamespace(fk=SimpleNamespace(joint_names=[f"j{i}" for i in range(29,0,-1)]),
+                                 motion_ends=torch.tensor([2,4]), motion_names=["a","b"],
+                                 root_pos_w=torch.ones(4,3), root_quat_w=torch.ones(4,4),
+                                 joint_pos=torch.arange(29).repeat(4,1))
+        command = SimpleNamespace(motion=motion, time_steps=torch.zeros(1,dtype=torch.long))
+        with TemporaryDirectory() as tmp, patch("mujoco.mj_saveModel"), \
+                patch("monitor.subprocess.Popen") as popen:
+            popen.return_value.poll.return_value = 0
+            cap = Capture(tmp, "G1", 50, 3)
+            for i in range(4):
+                command.time_steps[0] = i
+                cap.take(i, env, command)
+            with np.load(Path(tmp)/"videos/G1_it0000003.npz") as trace:
+                self.assertEqual(trace["motion_name"].tolist(), ["a","a","b","b"])
+                self.assertEqual(trace["reference_qpos"][0,7], 28)
+                self.assertEqual(trace["reference_qpos"][0,0], 2)
+
     def test_chinese_metrics(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()

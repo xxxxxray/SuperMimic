@@ -3,6 +3,9 @@ import os
 import sys
 from types import SimpleNamespace
 
+if __name__ == "__main__" and os.getenv("SM_TRAIN_APPROVAL") != "开始训练":
+    raise SystemExit("缺少本次训练授权，已退出。")
+
 # Import the train module first. It binds each torchrun rank to one GPU before
 # loading CUDA, so this launcher must not import torch or mjlab ahead of it.
 os.environ["WANDB_MODE"] = "disabled"
@@ -10,11 +13,13 @@ from supermimic.scripts import train
 from supermimic.runners import supermimic_runner
 from supermimic.utils import logger as log_module
 from monitor import Capture, Monitor
+from assessment import Assessments
 
 
 class LocalRunner(supermimic_runner.SuperMimicRunner):
     monitor = None
     capture = None
+    assessments = None
 
     def _init_wandb(self, log_dir, name_suffix=""):
         # Called on rank 0 only after the run directory has been allocated.
@@ -22,7 +27,10 @@ class LocalRunner(supermimic_runner.SuperMimicRunner):
         from torch.utils.tensorboard import SummaryWriter
 
         robot = self.task_id.rsplit("-", 1)[1]
-        self.monitor = Monitor(log_dir, robot, SummaryWriter(str(log_dir), flush_secs=10))
+        last = self.cfg.max_iterations - 1
+        self.monitor = Monitor(log_dir, robot, SummaryWriter(str(log_dir), flush_secs=10),
+                               last, self.cfg.world_size)
+        self.assessments = Assessments(last, len(self.motion.motion_names))
         self.capture = Capture(log_dir, robot, 1.0/self.env.unwrapped.step_dt,
                                self.cfg.max_iterations - 1)
         log_module.wandb = SimpleNamespace(log=self._local_log)
@@ -35,19 +43,29 @@ class LocalRunner(supermimic_runner.SuperMimicRunner):
     def step(self):
         collected = super().step()
         if self.capture:
-            self.capture.take(self._iteration, self.env.unwrapped)
+            self.capture.take(self._iteration, self.env.unwrapped, self.motion_cmd)
         return collected
 
+    def on_snapshot(self, run, snapshot, step):
+        self.assessments.on_snapshot(run, snapshot, step)
+
     def run(self):
+        from reliability import run_reliable
+        if os.getenv("SM_TRAIN_APPROVAL") != "开始训练":
+            raise RuntimeError("缺少本次训练授权")
         old = log_module.wandb
+        complete = False
         try:
-            super().run()
+            run_reliable(self)
+            complete = True
         finally:
             log_module.wandb = old
-            if self.monitor:
-                self.monitor.close()
+            if self.assessments:
+                self.assessments.finish(complete)
             if self.capture:
                 self.capture.finish()
+            if self.monitor:
+                self.monitor.close()
 
 
 def keep_local(files):
@@ -60,9 +78,4 @@ if __name__ == "__main__":
         raise SystemExit("Only Unitree G1 is supported")
     supermimic_runner.log_model_artifact = keep_local
     train.SuperMimicRunner = LocalRunner
-    if sys.argv[1:2] == ["eval"]:
-        from supermimic.evaluation.tracking import cli
-        del sys.argv[1]
-        cli()
-    else:
-        train.main()
+    train.main()

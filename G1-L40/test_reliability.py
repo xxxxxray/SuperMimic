@@ -96,6 +96,18 @@ class CheckpointTests(unittest.TestCase):
     def save(self):
         rel._save_full(self.r, self.run, self.root, self.fingerprint, self.ratio, self.cfg, 3.7)
 
+    def test_record_setup(self):
+        path = self.run / "run_config.json"
+        rel._json(path, {"runner_cfg": {"lr": 0.0002}})
+        self.r._motion_sha256 = "b" * 64
+        self.r.env.num_envs = 512
+        self.r.env.unwrapped.sim.mj_model = Box(opt=Box(iterations=10))
+        rel._record_setup(self.r, self.run)
+        config = rel._read_json(path)
+        self.assertEqual(config["runner_cfg"]["lr"], .0002)
+        self.assertEqual(config["local"]["num_envs"], 512)
+        self.assertEqual(config["local"]["motion_sha256"], "b" * 64)
+
     def test_round_trip_tensors_cursors_and_rng(self):
         self.save()
         expected = random.random(), float(np.random.rand()), torch.rand(1).item()

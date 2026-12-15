@@ -17,7 +17,8 @@ FIELDS = frozenset((
     "step total_steps progress elapsed_s eta_s iter_s fps reward episode_length "
     "policy_reward wm_loss value_loss grad_norm policy_loss lr wm_lr body_pos "
     "joint_pos gpu_gib success_rate failed normalized_return cpu_percent ram_gib "
-    "ram_total_gib disk_free_gib disk_total_gib state_free_gib critic_lr"
+    "ram_total_gib disk_free_gib disk_total_gib state_free_gib critic_lr "
+    "wm_grad_norm critic_grad_norm gpu_hours"
 ).split())
 GPU_FIELD = re.compile(r"gpu[0-9]+_(?:util|mem_gib|total_gib|temp_c|power_w)")
 
@@ -105,7 +106,7 @@ def evaluations(root, folder, videos):
         if data.get("mode") not in ("clean", "push"):
             continue
         report = {k: data[k] for k in ("step", "clips", "failed", "normalized_return", "push_speed", "pushed",
-                                       "body_pos", "joint_pos") if finite(data.get(k))}
+                                      "body_pos", "joint_pos", "wm_mse8", "wm_windows") if finite(data.get(k))}
         rate = data.get("success_rate")
         if finite(rate) and 0 <= rate <= 1:
             report["success_rate"] = 100 * rate  # Reports store a fraction, logs a percent.
@@ -457,15 +458,17 @@ const groups=[
   ['episode_length','平均回合长度 · 步','最近完成的回合平均持续步数，频繁提前终止会缩短回合。'],
   ['body_pos','身体位置误差 · 米','跟踪刚体相对位置的平均偏差，越低通常越好。'],
   ['joint_pos','关节角误差 · 弧度','所有关节角度差的向量范数，并非单关节平均值。'],
-  ['success_rate','成功率 · %','训练日志中记录的动作成功比例，请结合动作集与采样方式判断。'],
-  ['failed','失败数','训练日志记录的失败数，比较前应确认动作总数一致。'],
-  ['normalized_return','归一化回报','训练日志中的归一化指标，独立评测结果单列。']
+  ['success_rate','全量成功率 · %','仅显示全量无扰动独立评测，抽样结果见独立评测页。'],
+  ['failed','全量失败数','全量无扰动评测。比较前请确认动作集相同。'],
+  ['normalized_return','全量归一化回报','来自全量无扰动独立评测。']
  ],
  [
   ['wm_loss','世界模型损失','多步状态预测的加权误差，需结合实际跟踪结果判断。'],
   ['policy_loss','策略损失','训练器记录的策略优化目标。指标缺失时不从回报反推。'],
   ['value_loss','价值函数损失','价值预测与训练目标的偏差。'],
   ['grad_norm','梯度范数','策略梯度大小。突增时检查损失与仿真回报。'],
+  ['wm_grad_norm','世界模型梯度范数','裁剪前的梯度范数。'],
+  ['critic_grad_norm','价值网络梯度范数','裁剪前的梯度范数。'],
   ['policy_reward','想象轨迹回报率','由世界模型预测，不能直接当作真实仿真回报。'],
   ['lr','策略学习率','策略参数更新的步长。'],
   ['wm_lr','世界模型学习率','动力学模型参数更新的步长。'],
@@ -473,6 +476,7 @@ const groups=[
  ],
  [
   ['progress','总进度 · %','按计划轮次计算，与动作成功率分开统计。'],
+  ['gpu_hours','累计训练卡时','累计训练时长乘训练卡数。租赁计费还可能包括空闲时间。'],
   ['iter_s','每轮耗时 · 秒','单轮训练所需时间，编译和保存检查点可能引起波动。'],
   ['fps','采样速度 · 步/秒','主进程每秒采样步数，不能直接乘卡数作为实测总速度。'],
   ['elapsed_s','已用时间 · 秒','本次运行累计用时。'],
@@ -609,14 +613,14 @@ function showRecords(item){
  if(tab===4){
   if(!item.evaluations.length){node(block,'p','尚无独立评测结果。');return}
   node(block,'p','按评测时间倒序显示。请核对动作集和扰动条件后再比较。');
-  table(block,['轮次','动作集','条件','片段数','成功率','失败数','归一化回报','身体误差 · 米','关节误差 · 弧度','最佳记录','录像','评测编号','数据指纹'],item.evaluations.map(r=>{
+  table(block,['轮次','动作集','条件','片段数','成功率','失败数','归一化回报','身体误差 · 米','关节误差 · 弧度','世界模型第 8 步加权均方误差','有效窗口数','最佳记录','录像','评测编号','数据指纹'],item.evaluations.map(r=>{
    const links=document.createElement('span');
    for(const c of r.videos){
     const button=node(links,'button',titles[c.kind]);
     button.onclick=()=>{clip.value=c.url;play();video.scrollIntoView({block:'center'})};
    }
    const condition=r.mode==='push'?'推扰 '+fmt(r.push_speed)+' 米/秒 · '+exact(r.pushed)+' 段':mode[r.mode];
-   return [exact(r.step),split[r.split],condition,exact(r.clips),pct(r.success_rate),exact(r.failed),fmt(r.normalized_return),fmt(r.body_pos),fmt(r.joint_pos),r.current_best?'当前最佳':r.best?'曾入选':'—',r.videos.length?links:'—',r.id,r.dataset||'—'];
+   return [exact(r.step),split[r.split],condition,exact(r.clips),pct(r.success_rate),exact(r.failed),fmt(r.normalized_return),fmt(r.body_pos),fmt(r.joint_pos),fmt(r.wm_mse8),exact(r.wm_windows),r.current_best?'当前最佳':r.best?'曾入选':'—',r.videos.length?links:'—',r.id,r.dataset||'—'];
   }));
  }else{
   node(block,'p','目录 '+item.id+' · 只列文件及大小，不加载模型。');
@@ -634,7 +638,11 @@ function showTab(){
  if(tab>=4){selected.forEach(showRecords);return}
  selected.forEach((item,i)=>node(legend,'span',(i?'对比 · ':'当前 · ')+item.name));
  const series=selected.map(r=>r.rows);
- for(const metric of groups[tab])plot(series,metric);
+ for(const metric of groups[tab]){
+  const full=['success_rate','failed','normalized_return'].includes(metric[0]);
+  plot(full?selected.map(r=>r.evaluations.filter(e=>e.split==='full'&&e.mode==='clean')
+    .sort((a,b)=>a.step-b.step)):series,metric);
+ }
  if(tab===3){
   const gpuKeys=new Set();
   for(const rows of series)for(const row of rows)for(const key of Object.keys(row))if(/^gpu[0-9]+_/.test(key))gpuKeys.add(key);
