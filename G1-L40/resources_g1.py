@@ -1,6 +1,7 @@
 """Best-effort host counters for the G1 monitor. Never initialise a CUDA context."""
 import csv
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -41,11 +42,18 @@ def _cpu():
     return {"cpu_percent": round(100 * min(1.0, max(0.0, busy)), 2)}
 
 
+def _memory(used, total):
+    if total <= 0 or used < 0:
+        return {}
+    return {"ram_total_gib": round(total / 2**30, 3), "ram_gib": round(used / 2**30, 3),
+            "ram_percent": round(100 * used / total, 2)}
+
+
 def _ram():
     try:
         total = int(Path("/sys/fs/cgroup/memory.max").read_text())
         used = int(Path("/sys/fs/cgroup/memory.current").read_text())
-        return {"ram_total_gib": round(total / 2**30, 3), "ram_gib": round(used / 2**30, 3)}
+        return _memory(used, total)
     except (OSError, ValueError):
         pass
     fields = {}
@@ -55,14 +63,27 @@ def _ram():
             if name in ("MemTotal", "MemAvailable"):
                 fields[name] = int(rest.split()[0])
     total = fields["MemTotal"]
-    return {"ram_total_gib": round(total / 2**20, 3),
-            "ram_gib": round((total - fields["MemAvailable"]) / 2**20, 3)}
+    return _memory((total - fields["MemAvailable"]) * 1024, total * 1024)
 
 
 def _disk():
-    disk = shutil.disk_usage(".")
-    return {"disk_free_gib": round(disk.free / 2**30, 3),
-            "disk_total_gib": round(disk.total / 2**30, 3)}
+    # Report usage by mount, independently of the dashboard's working directory.
+    mounts = {"disk": Path(__file__).resolve().parent}
+    if os.name == "posix":
+        mounts.update(root_disk="/", shm="/dev/shm")
+    counters = {}
+    for name, path in mounts.items():
+        try:
+            disk = shutil.disk_usage(path)
+        except OSError:
+            continue
+        if disk.total <= 0:
+            continue
+        for field in ("free", "used", "total"):
+            counters[f"{name}_{field}_gib"] = round(getattr(disk, field) / 2**30, 3)
+        # A filesystem may reserve blocks. Its reported free and used need not sum to total.
+        counters[f"{name}_percent"] = round(100 * disk.used / disk.total, 2)
+    return counters
 
 
 def _gpus():
@@ -88,6 +109,9 @@ def _gpus():
                 if key.endswith("_gib"):
                     value /= 1024
                 counters[f"gpu{index}_{key}"] = round(value, 3)
+        used, total = (counters.get(f"gpu{index}_{k}_gib") for k in ("mem", "total"))
+        if used is not None and total:
+            counters[f"gpu{index}_mem_percent"] = round(100 * used / total, 2)
     return counters
 
 

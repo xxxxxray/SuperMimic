@@ -19,9 +19,11 @@ FIELDS = frozenset((
     "policy_reward wm_loss value_loss grad_norm policy_loss lr wm_lr body_pos "
     "joint_pos gpu_gib success_rate failed normalized_return cpu_percent ram_gib "
     "ram_total_gib disk_free_gib disk_total_gib state_free_gib critic_lr "
-    "wm_grad_norm critic_grad_norm gpu_hours"
-).split())
-GPU_FIELD = re.compile(r"gpu[0-9]+_(?:util|mem_gib|total_gib|temp_c|power_w)")
+    "wm_grad_norm critic_grad_norm gpu_hours global_fps ram_percent stage "
+    "overall_progress overall_eta_s"
+).split()) | {f"{name}_{field}" for name in ("disk", "root_disk", "shm")
+              for field in ("total_gib", "used_gib", "free_gib", "percent")}
+GPU_FIELD = re.compile(r"gpu[0-9]+_(?:util|mem_gib|mem_percent|peak_gib|total_gib|temp_c|power_w)")
 
 
 def finite(value):
@@ -115,12 +117,13 @@ def evaluations(root, folder, videos):
         digest = data.get("dataset_sha256")
         if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
             digest = ""
-        current = (data["mode"] == "clean" and data["split"] == "full" and data.get("training_list_checked") is True
-                   and best.get(digest) == path.parent.name)
+        verified = (data["mode"] == "clean" and data["split"] == "full"
+                    and data.get("training_list_checked") is True and bool(digest))
+        current = verified and best.get(digest) == path.parent.name
         report.update(id=path.parent.name, split=data["split"], mode=data["mode"],
-                      dataset=digest[:12], current_best=current,
+                      dataset=digest[:12], current_best=current, verified=verified,
                       snapshot=Path(snap).name if isinstance(snap, str) else "",
-                      best=data.get("best") is True, modified=int(path.stat().st_mtime), videos=[])
+                      best=verified and data.get("best") is True, modified=int(path.stat().st_mtime), videos=[])
         for name, kind in (("clip.mp4", "evaluation"), ("replay.mp4", "replay")):
             clip = index_video(root, path.with_name(name), videos, kind)
             if clip:
@@ -353,6 +356,11 @@ section,.live{margin-bottom:15px}
 .hardware .track{margin:6px 0}
 .hardware p{font-size:12px}
 #host>div{background:transparent;border:1px solid var(--line)}
+#host{grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr))}
+#scores{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:12px;margin-top:12px}
+#scores strong{color:var(--ink);font-size:19px}
+#scores small{display:block;overflow-wrap:anywhere}
+#stage{color:#dbf7e7}
 #devices b{color:var(--ink)}
 nav{justify-content:flex-start;gap:6px;margin:18px 0 12px}
 nav button{padding:6px 13px}
@@ -407,11 +415,14 @@ details p{margin-top:6px}
   <p id="message"></p>
   <div id="progress">
    <article class="progress">
+    <b id="stage"></b>
     <div class="row"><b>总进度</b><strong id="percent"></strong></div>
     <div id="bar"></div><div class="row"><span id="steps"></span><small id="eta"></small></div>
+    <small id="runTarget"></small>
    </article>
    <div class="cards"></div>
   </div>
+  <div id="scores"></div>
  </section>
  <details class="live" open>
   <summary>服务器实时资源 <small>按物理 GPU 编号统计，包含其他进程</small></summary>
@@ -452,6 +463,7 @@ const run=$('#run'),compare=$('#compare'),clip=$('#clip'),video=$('video');
 const fmt=n=>Number.isFinite(n)?n.toLocaleString('zh-CN',{maximumSignificantDigits:5}):'—';
 const exact=n=>Number.isFinite(n)?n.toLocaleString('zh-CN'):'—';
 const pct=n=>Number.isFinite(n)?fmt(n)+'%':'—';
+const success=n=>Number.isFinite(n)?n.toFixed(4)+'%':'—';
 const dur=t=>Number.isFinite(t)&&t>=0?Math.floor(t/3600)+'时 '+Math.floor(t%3600/60)+'分 '+Math.floor(t%60)+'秒':'—';
 const date=t=>new Date(t*1000).toLocaleString('zh-CN');
 const split={full:'全量',unseen:'未见动作',validation:'验证集',sample:'抽样'};
@@ -469,9 +481,9 @@ const groups=[
   ['episode_length','平均回合长度 · 步','最近完成的回合平均持续步数，频繁提前终止会缩短回合。'],
   ['body_pos','身体位置误差 · 米','跟踪刚体相对位置的平均偏差，越低通常越好。'],
   ['joint_pos','关节角误差 · 弧度','所有关节角度差的向量范数，并非单关节平均值。'],
-  ['success_rate','全量成功率 · %','仅显示全量无扰动独立评测，抽样结果见独立评测页。'],
-  ['failed','全量失败数','全量无扰动评测。比较前请确认动作集相同。'],
-  ['normalized_return','全量归一化回报','来自全量无扰动独立评测。']
+  ['success_rate','全量成功率 · %','仅显示已核对训练清单的全量无扰动独立评测，抽样结果见独立评测页。'],
+  ['failed','全量失败数','仅统计已核验全量无扰动评测。比较前请确认动作集相同。'],
+  ['normalized_return','全量归一化回报','来自已核验全量无扰动独立评测。']
  ],
  [
   ['wm_loss','世界模型损失','多步状态预测的加权误差，需结合实际跟踪结果判断。'],
@@ -486,25 +498,30 @@ const groups=[
   ['critic_lr','价值网络学习率','价值函数参数更新的步长。']
  ],
  [
-  ['progress','总进度 · %','按计划轮次计算，与动作成功率分开统计。'],
+  ['overall_progress','累计总进度 · %','当前轮次占累计 60,000 轮预算的比例。'],
+  ['progress','本次目标进度 · %','按本次运行的累计目标轮数计算。'],
   ['gpu_hours','累计训练卡时','累计训练时长乘训练卡数。租赁计费还可能包括空闲时间。'],
   ['iter_s','每轮耗时 · 秒','单轮训练所需时间，编译和保存检查点可能引起波动。'],
-  ['fps','采样速度 · 步/秒','主进程每秒采样步数，不能直接乘卡数作为实测总速度。'],
-  ['elapsed_s','已用时间 · 秒','本次运行累计用时。'],
-  ['eta_s','预计剩余 · 秒','按训练速度估算，启动阶段误差可能较大。'],
+  ['global_fps','整机吞吐 · 环境步/秒','同步轮数增量乘每卡环境数和卡数，除以相邻两条日志的实际耗时。'],
+  ['fps','主进程采样 · 环境步/秒','上游单进程记录，用于检查主进程采样速度。'],
+  ['elapsed_s','累计训练时长 · 秒','含已恢复断点中记录的训练时长，不含停机等待。'],
+  ['overall_eta_s','距累计上限 · 秒','按最近区间速度推算到 60,000 轮，不含阶段间等待。'],
+  ['eta_s','本次目标预计剩余 · 秒','按训练速度估算，启动阶段误差可能较大。'],
   ['total_steps','计划轮次','本次运行设定的目标。']
  ],
  [
   ['gpu_gib','主进程峰值显存 · GiB','仅统计主进程 PyTorch 分配峰值。'],
   ['cpu_percent','CPU 使用率 · %','两次采样间非空闲 CPU 时间的占比。'],
-  ['ram_gib','系统内存已用 · GiB','内存总量减去可用内存。'],
-  ['ram_total_gib','系统总内存 · GiB','主机可见的内存总量。'],
-  ['disk_free_gib','磁盘可用 · GiB','训练工作目录所在文件系统剩余空间。'],
-  ['disk_total_gib','磁盘总量 · GiB','训练工作目录所在文件系统总量。'],
+  ['ram_percent','系统内存使用率 · %','优先按容器内存用量和配额计算，包含内存盘和文件缓存。'],
+  ['ram_gib','系统内存已用 · GiB','优先使用容器的实际用量。'],
+  ['ram_total_gib','系统内存上限 · GiB','优先取容器内存配额。'],
+  ...[['disk','数据盘','项目目录'],['root_disk','系统盘','根目录'],['shm','内存盘','/dev/shm']].flatMap(([id,name,path])=>
+    [['percent','使用率 · %'],['used_gib','已用 · GiB'],['free_gib','可用 · GiB'],['total_gib','容量 · GiB']].map(([key,label])=>
+      [id+'_'+key,name+label,path+' 所在文件系统。使用率按已用容量占总量的比例计算。'])),
   ['state_free_gib','恢复目录可用 · GiB','完整恢复状态所在文件系统的可用空间。']
  ]
 ];
-const gpuLabels={util:'使用率 · %',mem_gib:'显存已用 · GiB',total_gib:'显存总量 · GiB',temp_c:'温度 · ℃',power_w:'功耗 · W'};
+const gpuLabels={util:'使用率 · %',mem_gib:'显存已用 · GiB',mem_percent:'显存使用率 · %',peak_gib:'采样显存峰值 · GiB',total_gib:'显存总量 · GiB',temp_c:'温度 · ℃',power_w:'功耗 · W'};
 let items=[],hasPreview=false,selected=[],clips=[],tab=0;
 function node(parent,tag,text,cls){
  const el=document.createElement(tag);
@@ -526,24 +543,27 @@ function bar(parent,value){
 }
 function hardware(data){
  $('#host').replaceChildren();$('#devices').replaceChildren();
- const ids=new Set(Object.keys(data).map(k=>/^gpu([0-9]+)_/.exec(k)?.[1]).filter(Boolean));
- for(const id of [...ids].sort((a,b)=>a-b)){
+ const missing=[];
+ for(const id of [0,1,2,3]){
   const gpu=node($('#devices'),'div'),row=node(gpu,'div',undefined,'row');
   const val=k=>data['gpu'+id+'_'+k];
-  node(row,'b','GPU '+id);node(row,'strong',pct(val('util')));
+  if(!Object.keys(gpuLabels).some(k=>Number.isFinite(val(k))))missing.push(id);
+  node(row,'b','GPU '+id+' 利用率');node(row,'strong',pct(val('util')));
   bar(gpu,val('util'));
-  node(gpu,'p','显存 '+fmt(val('mem_gib'))+' / '+fmt(val('total_gib'))+' GiB');
+  node(gpu,'p','显存 '+fmt(val('mem_gib'))+' / '+fmt(val('total_gib'))+' GiB · '+pct(val('mem_percent')));
   node(gpu,'p','温度 '+fmt(val('temp_c'))+' ℃ · 功耗 '+fmt(val('power_w'))+' W');
  }
- const ratio=(n,total)=>total>0?100*n/total:NaN;
- for(const [name,value,percent] of [
-  ['CPU 使用率',pct(data.cpu_percent),data.cpu_percent],
-  ['系统内存已用',fmt(data.ram_gib)+' / '+fmt(data.ram_total_gib)+' GiB',ratio(data.ram_gib,data.ram_total_gib)],
-  ['磁盘可用',fmt(data.disk_free_gib)+' / '+fmt(data.disk_total_gib)+' GiB',ratio(data.disk_free_gib,data.disk_total_gib)]]){
+ for(const [key,name] of [['cpu','CPU'],['ram','系统内存'],['shm','内存盘'],['root_disk','系统盘'],['disk','数据盘']]){
    const box=node($('#host'),'div'),row=node(box,'div',undefined,'row');
-   node(row,'small',name);node(row,'b',value);bar(box,percent);
+   const percent=data[key+'_percent'];
+   node(row,'small',name+'使用率');node(row,'b',pct(percent));bar(box,percent);
+   if(key==='cpu'){node(box,'p','两次采样间的平均占用');continue}
+   const used=key==='ram'?data.ram_gib:data[key+'_used_gib'];
+   node(box,'p','已用 '+fmt(used)+' / '+fmt(data[key+'_total_gib'])+' GiB');
+   if(key!=='ram')node(box,'p','可用 '+fmt(data[key+'_free_gib'])+' GiB');
  }
- $('#hostInfo').textContent=ids.size?'':'未读取到 GPU 计数器。';
+ $('#hostInfo').textContent=(missing.length?'未读到 GPU '+missing.join('、')+' 的计数器。':'')+
+   '内存盘占用计入系统内存。数据盘按项目目录统计，默认内存盘断点在实例重启后可能丢失。';
 }
 function plot(series,[key,label,help]){
  const card=node($('.plots'),'article');
@@ -631,7 +651,7 @@ function showRecords(item){
     button.onclick=()=>{clip.value=c.url;play();video.scrollIntoView({block:'center'})};
    }
    const condition=r.mode==='push'?'推扰 '+fmt(r.push_speed)+' 米/秒 · '+exact(r.pushed)+' 段':mode[r.mode];
-   return [exact(r.step),split[r.split],condition,exact(r.clips),pct(r.success_rate),exact(r.failed),fmt(r.normalized_return),fmt(r.body_pos),fmt(r.joint_pos),fmt(r.wm_mse8),exact(r.wm_windows),r.current_best?'当前最佳':r.best?'曾入选':'—',r.videos.length?links:'—',r.id,r.dataset||'—'];
+   return [exact(r.step),split[r.split],condition,exact(r.clips),success(r.success_rate),exact(r.failed),fmt(r.normalized_return),fmt(r.body_pos),fmt(r.joint_pos),fmt(r.wm_mse8),exact(r.wm_windows),r.current_best?'当前最佳':r.best?'曾入选':'—',r.videos.length?links:'—',r.id,r.dataset||'—'];
   }));
  }else{
   node(block,'p','目录 '+item.id+' · 只列文件及大小，不加载模型。');
@@ -651,7 +671,7 @@ function showTab(){
  const series=selected.map(r=>r.rows);
  for(const metric of groups[tab]){
   const full=['success_rate','failed','normalized_return'].includes(metric[0]);
-  plot(full?selected.map(r=>r.evaluations.filter(e=>e.split==='full'&&e.mode==='clean')
+  plot(full?selected.map(r=>r.evaluations.filter(e=>e.verified)
     .sort((a,b)=>a.step-b.step)):series,metric);
  }
  if(tab===3){
@@ -659,9 +679,27 @@ function showTab(){
   for(const rows of series)for(const row of rows)for(const key of Object.keys(row))if(/^gpu[0-9]+_/.test(key))gpuKeys.add(key);
   for(const key of [...gpuKeys].sort()){
    const [,id,k]=/^gpu([0-9]+)_(.*)$/.exec(key);
-   plot(series,[key,'GPU '+id+' '+gpuLabels[k],'物理显卡在训练采样时的整卡读数。']);
+   plot(series,[key,'GPU '+id+' '+gpuLabels[k],k==='peak_gib'?'本次运行的整卡已用显存采样最大值，可能错过短时峰值。':'物理显卡在训练采样时的整卡读数。']);
   }
  }
+}
+function scores(reports){
+ const box=$('#scores');
+ box.replaceChildren();
+ function card(title,r,empty){
+  const cell=node(box,'article');
+  node(cell,'b',title);
+  if(!r){node(cell,'p',empty);return}
+  node(cell,'small','第 '+exact(r.step)+' 轮 · '+split[r.split]+' · '+mode[r.mode]+' · '+(r.dataset||'无指纹'));
+  node(cell,'strong',success(r.success_rate)+' 成功');
+  node(cell,'p','失败 '+exact(r.failed)+' / '+exact(r.clips)+' 段 · 归一化回报 '+fmt(r.normalized_return));
+ }
+ const latest=items=>items.reduce((a,b)=>!a||a.step<b.step?b:a,null);
+ card('最近无扰动抽样',latest(reports.filter(r=>r.mode==='clean'&&r.split==='sample')),'尚无抽样结果。');
+ card('最近已核验全量',latest(reports.filter(r=>r.verified)),'尚无匹配训练清单的全量无扰动结果。');
+ const best=reports.filter(r=>r.current_best);
+ if(!best.length)card('本次运行历史最佳',null,'仅在全量无扰动评测核验训练清单并选优后显示。');
+ for(const r of best)card('本次运行历史最佳',r);
 }
 function draw(){
  const item=items.find(r=>r.id===run.value);
@@ -685,22 +723,31 @@ function draw(){
  videos();
  if(!item)return;
  const d=item.rows.at(-1);
+ const stages=[...document.querySelectorAll('#stages li')];
+ const idx=stages.findIndex(el=>d.step<=Number(el.dataset.round));
+ const budget=Number(stages.at(-1).dataset.round);
+ const total=d.overall_progress??(d.step<=budget?100*d.step/budget:undefined);
+ const eta=d.overall_eta_s??(d.total_steps===budget?d.eta_s:undefined);
+ $('#stage').textContent=idx<0?'计划范围外':'第'+['一','二','三','四'][idx]+'阶段 · '+stages[idx].querySelector('p').textContent;
  $('#message').textContent=exact(item.count)+' 条记录 · 日志更新于 '+date(item.modified);
- $('#percent').textContent=pct(d.progress);
- $('#bar').replaceChildren();bar($('#bar'),d.progress);
- $('#steps').textContent='第 '+exact(d.step)+' / '+exact(d.total_steps)+' 轮';
- $('#eta').textContent='预计剩余 '+dur(d.eta_s);
+ $('#percent').textContent=pct(total);
+ $('#bar').replaceChildren();bar($('#bar'),total);
+ $('#steps').textContent='第 '+exact(d.step)+' / '+exact(budget)+' 轮';
+ $('#eta').textContent='预计剩余 '+dur(eta);
+ $('#runTarget').textContent=d.total_steps&&d.total_steps!==budget?
+  '本次目标 '+exact(d.total_steps)+' 轮 · 已完成 '+pct(d.progress)+' · 预计剩余 '+dur(d.eta_s):'';
+ scores(item.evaluations);
  const cards=$('.cards');
  cards.replaceChildren();
  for(const [label,value] of [
-  ['训练时长',dur(d.elapsed_s)],['每轮耗时 · 秒',fmt(d.iter_s)],['采样速度 · 步/秒',fmt(d.fps)],
+  ['累计训练时长',dur(d.elapsed_s)],['每轮耗时 · 秒',fmt(d.iter_s)],['整机吞吐 · 环境步/秒',fmt(d.global_fps)],
   ['平均回合回报',fmt(d.reward)],['平均回合长度 · 步',fmt(d.episode_length)],['主进程显存峰值 · GiB',fmt(d.gpu_gib)]]){
   const card=node(cards,'article');node(card,'small',label);node(card,'strong',value);
  }
  const block=$('#comparison');
  block.hidden=!other;block.replaceChildren();
- if(other)table(block,['任务','轮次','进度','回合回报','世界模型损失','身体误差 · 米','关节误差 · 弧度','每轮耗时 · 秒','采样速度 · 步/秒'],selected.map(r=>{
-  const e=r.rows.at(-1);return [r.name,exact(e.step),pct(e.progress),fmt(e.reward),fmt(e.wm_loss),fmt(e.body_pos),fmt(e.joint_pos),fmt(e.iter_s),fmt(e.fps)];
+ if(other)table(block,['任务','轮次','本次目标进度','回合回报','世界模型损失','身体误差 · 米','关节误差 · 弧度','每轮耗时 · 秒','整机吞吐 · 环境步/秒'],selected.map(r=>{
+  const e=r.rows.at(-1);return [r.name,exact(e.step),pct(e.progress),fmt(e.reward),fmt(e.wm_loss),fmt(e.body_pos),fmt(e.joint_pos),fmt(e.iter_s),fmt(e.global_fps)];
  }));
  showTab();
 }

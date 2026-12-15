@@ -18,6 +18,44 @@ from schedule_g1 import MILESTONES, MAX_ROUNDS, planned_rounds
 
 
 class MonitorTests(unittest.TestCase):
+    def test_world_throughput_resources_and_best(self):
+        with TemporaryDirectory() as tmp, patch("monitor.resources_g1.sample") as sample:
+            folder = Path(tmp)
+            cfg = dict(env_cfg=dict(scene=dict(num_envs=2048)), runner_cfg=dict(world_size=4))
+            (folder / "run_config.json").write_text(json.dumps(cfg))
+            sample.side_effect = [
+                {"gpu3_mem_gib": 28, "shm_percent": 50, "root_disk_used_gib": 7},
+                {"gpu3_mem_gib": 21, "disk_percent": 75, "ram_percent": 29},
+            ]
+            writer = SummaryWriter(tmp)
+            mon = Monitor(folder, "G1", writer, last=10000, world_size=4)
+            ev = folder / "evaluations" / "it0001000"
+            ev.mkdir(parents=True)
+            summary = dict(step=1000, split="full", mode="clean", dataset_sha256="a"*64,
+                           success_rate=.8, failed=10, normalized_return=.9,
+                           training_list_checked=True, best=True)
+            (ev / "summary.json").write_text(json.dumps(summary))
+            mon.start, mon.elapsed_base = 10, 20
+            with patch("monitor.time.monotonic", return_value=11):
+                mon.write({"Perf/total_fps": 512, "Metrics/motion/error_body_pos": .023}, 1000, 8)
+            with patch("monitor.time.monotonic", return_value=13):
+                mon.write({"Perf/total_fps": 1, "Loss/state": .25, "Policy/value_function": .9,
+                           "Policy/grad_norm": .3, "Perf/actor_lr": .0004}, 1010, 10)
+            mon.close()
+            one, two = [json.loads(s) for s in (folder / "metrics.jsonl").read_text().splitlines()]
+            self.assertNotIn("global_fps", one)
+            self.assertEqual((one["stage"], two["stage"]), (1, 2))
+            self.assertEqual((one["shm_percent"], one["root_disk_used_gib"]), (50, 7))
+            self.assertEqual(two["global_fps"], 40960)
+            self.assertEqual(two["fps"], 1)
+            self.assertEqual(two["elapsed_s"], 23)
+            self.assertEqual((two["gpu3_peak_gib"], two["gpu3_mem_gib"]), (28, 21))
+            self.assertEqual((two["wm_loss"], two["value_loss"], two["grad_norm"]), (.25, .9, .3))
+            event = EventAccumulator(tmp).Reload()
+            self.assertEqual(event.Scalars("历史最佳/入选轮次")[0].value, 1000)
+            self.assertEqual(event.Scalars("历史最佳/失败动作数")[0].value, 10)
+            self.assertEqual(event.Scalars("性能/整机每秒环境步数")[0].value, 40960)
+
     def test_round_cap_and_stage_lengths(self):
         self.assertEqual(MILESTONES, (1000, 10000, 40000, 60000))
         self.assertEqual(MAX_ROUNDS, 60000)

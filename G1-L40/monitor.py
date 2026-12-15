@@ -9,7 +9,7 @@ import time
 
 import numpy as np
 import resources_g1
-from schedule_g1 import MILESTONES
+from schedule_g1 import MILESTONES, MAX_ROUNDS
 
 # Field on the Chinese page, source key, TensorBoard tag.
 METRICS = (
@@ -22,6 +22,7 @@ METRICS = (
     ("body_pos", "error_body_pos", "跟踪/身体位置误差_米"),
     ("joint_pos", "error_joint_pos", "跟踪/关节角误差范数_弧度"),
     ("fps", "Perf/total_fps", "性能/主进程每秒采样步数"),
+    ("global_fps", "global_fps", "性能/整机每秒环境步数"),
     ("gpu_gib", "gpu_gib", "性能/主进程峰值显存_GiB"),
     ("elapsed_s", "elapsed_s", "性能/已用时间_秒"),
     ("policy_loss", "Policy/loss", "策略/优化损失"),
@@ -33,13 +34,19 @@ METRICS = (
     ("state_free_gib", "System/state_free_gib", "资源/续训目录剩余_GiB"),
     *[(k, k, tag) for k, tag in (
         ("step", "进度/当前轮次"), ("total_steps", "进度/目标轮数"),
+        ("stage", "进度/当前阶段"), ("overall_progress", "进度/累计预算完成百分比"),
+        ("overall_eta_s", "进度/到达累计上限预计剩余_秒"),
         ("progress", "进度/完成百分比"), ("eta_s", "进度/预计剩余_秒"),
         ("iter_s", "性能/每轮耗时_秒"), ("gpu_hours", "性能/累计训练卡时"),
         ("cpu_percent", "资源/CPU使用率"), ("ram_gib", "资源/已用内存_GiB"),
-        ("ram_total_gib", "资源/内存限额_GiB"), ("disk_free_gib", "资源/磁盘剩余_GiB"),
-        ("disk_total_gib", "资源/磁盘容量_GiB"))],
+        ("ram_total_gib", "资源/内存限额_GiB"), ("ram_percent", "资源/内存使用率"))],
+    *[(f"{prefix}_{k}", f"{prefix}_{k}", f"资源/{label}{v}")
+      for prefix, label in (("disk", "数据盘"), ("root_disk", "系统盘"), ("shm", "内存盘"))
+      for k, v in (("used_gib", "已用_GiB"), ("total_gib", "容量_GiB"),
+                   ("free_gib", "剩余_GiB"), ("percent", "使用率"))],
     *[(f"gpu{i}_{k}", f"gpu{i}_{k}", f"显卡{i}/{v}") for i in range(4)
       for k, v in (("util", "利用率"), ("mem_gib", "已用显存_GiB"), ("total_gib", "总显存_GiB"),
+                   ("mem_percent", "显存使用率"), ("peak_gib", "采样显存峰值_GiB"),
                    ("power_w", "功耗_瓦"), ("temp_c", "温度_摄氏度"))],
 )
 
@@ -51,13 +58,16 @@ class Monitor:
         self.writer = writer
         self.start = time.monotonic()
         self.last, self.world_size = last, world_size
+        self.envs = self._environment_count()
+        self.peaks = {}
         self.elapsed_base = 0.0
         self.previous = None
         self.reports, self.highs = set(), {}
         self.stream = (self.folder / "metrics.jsonl").open("a", encoding="utf-8")
         writer.add_text("使用说明", f"**{robot}**　横轴为训练循环轮次。回报按最近完成的回合统计。"
                         "身体误差为跟踪刚体的相对位置误差均值，关节角误差为向量范数。"
-                        "主进程峰值只计 PyTorch 分配，整卡数据另列。独立评测按抽样、全量和扰动分组。", 0)
+                        "主进程峰值只计 PyTorch 分配，整卡数据按物理编号采样。"
+                        "整机吞吐按相邻记录间的总环境步数和实际时间计算。独立评测按抽样、全量和扰动分组。", 0)
         writer.add_custom_scalars({
             "训练进展": {"回合回报": ["Multiline", [METRICS[0][2]]],
                          "回合长度": ["Multiline", [METRICS[1][2]]]},
@@ -65,17 +75,37 @@ class Monitor:
                          "关节角度": ["Multiline", [METRICS[7][2]]]},
         })
 
+    def _environment_count(self):
+        """The upstream logger counts only rank zero's steps. Read the real per-rank size."""
+        try:
+            cfg = json.loads((self.folder / "run_config.json").read_text(encoding="utf-8"))
+            local = cfg.get("local", {})
+            old = cfg.get("env_cfg", {}).get("scene", {}).get("num_envs")
+            envs = local.get("num_envs", old)
+            ranks = cfg.get("runner_cfg", {}).get("world_size", self.world_size)
+            if (type(envs) is int and envs > 0 and (old is None or envs == old)
+                    and local.get("world_size", ranks) == ranks == self.world_size):
+                return envs * self.world_size
+        except (OSError, ValueError, AttributeError):
+            pass
+        return None
+
     def evaluations(self):
         for path in sorted((self.folder / "evaluations").glob("it*/summary.json")):
             if path in self.reports:
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
+                if (not isinstance(data, dict) or data.get("robot", "G1") != "G1"
+                        or data.get("mode") not in ("clean", "push")):
+                    continue
                 step = int(data["step"])
                 key = data["split"], data["mode"], data["dataset_sha256"]
                 split = {"sample":"抽样", "full":"全量", "validation":"验证", "unseen":"未见"}[key[0]]
                 prefix = f"评测/{split}/" + ("无扰动" if key[1] == "clean" else "扰动")
                 score = float(data["normalized_return"])
+                if not math.isfinite(score):
+                    continue
                 for name, tag in (("success_rate", "成功率百分比"), ("failed", "失败动作数"),
                                   ("normalized_return", "归一化回报"), ("body_pos", "身体误差_米"),
                                   ("joint_pos", "关节角误差_弧度"), ("wm_mse8", "世界模型第8步加权均方误差"),
@@ -83,10 +113,20 @@ class Monitor:
                     if data.get(name) is None:
                         continue
                     x = float(data[name]) * (100 if name == "success_rate" else 1)
-                    self.writer.add_scalar(f"{prefix}/{tag}", x, step)
+                    if math.isfinite(x):
+                        self.writer.add_scalar(f"{prefix}/{tag}", x, step)
                 if key[1] == "clean":
                     best = self.highs.get(key, score)
                     self.highs[key] = max(best, score)
+                    self.writer.add_scalar(f"{prefix}/历次最高归一化回报", self.highs[key], step)
+                    if (key[0] == "full" and data.get("training_list_checked") is True
+                            and data.get("best") is True):
+                        self.writer.add_scalar("历史最佳/入选轮次", step, step)
+                        self.writer.add_scalar("历史最佳/归一化回报", score, step)
+                        for name, tag, scale in (("failed", "失败动作数", 1), ("success_rate", "成功率百分比", 100)):
+                            value = data.get(name)
+                            if type(value) in (int, float) and math.isfinite(value):
+                                self.writer.add_scalar("历史最佳/" + tag, value * scale, step)
                     if best - score > 0.02:
                         msg = f"{prefix}第 {step} 轮归一化回报 {score:.4f}，低于先前最高 {best:.4f}"
                         self.writer.add_text("警报/回报下降", msg, step)
@@ -100,17 +140,35 @@ class Monitor:
         elapsed = self.elapsed_base + now - self.start
         values = dict(row, elapsed_s=elapsed, step=step, gpu_gib=peak,
                       gpu_hours=self.world_size*elapsed/3600, **resources_g1.sample())
+        for i in range(4):
+            memory = values.get(f"gpu{i}_mem_gib")
+            if memory is not None and math.isfinite(memory):
+                self.peaks[i] = max(memory, self.peaks.get(i, memory))
+                values[f"gpu{i}_peak_gib"] = self.peaks[i]
+        if 1 <= step <= MAX_ROUNDS:
+            values["stage"] = next(i for i, end in enumerate(MILESTONES, 1) if step <= end)
+            values["overall_progress"] = 100 * step / MAX_ROUNDS
         if self.last is not None:
             values.update(total_steps=self.last, progress=100*step/self.last)
-        if self.previous and step > self.previous[0]:
+            if step == self.last:
+                values["eta_s"] = 0
+        if step == MAX_ROUNDS:
+            values["overall_eta_s"] = 0
+        if self.previous and step > self.previous[0] and now > self.previous[1]:
             values["iter_s"] = (now-self.previous[1])/(step-self.previous[0])
+            if self.envs:
+                values["global_fps"] = self.envs / values["iter_s"]
+            if 1 <= step <= MAX_ROUNDS:
+                values["overall_eta_s"] = (MAX_ROUNDS - step) * values["iter_s"]
             if self.last is not None:
                 values["eta_s"] = max(0, self.last-step)*values["iter_s"]
         self.previous = (step, now)
         self.evaluations()
         entry = dict(step=step, robot=self.robot, run=self.folder.name)
         for name, key, tag in METRICS:
-            x = next((v for k, v in values.items() if k == key or k.endswith("/" + key)), None)
+            x = values.get(key)
+            if key in ("error_body_pos", "error_joint_pos"):
+                x = values.get("Metrics/motion/" + key, x)
             if x is None:
                 continue
             x = float(x)

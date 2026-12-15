@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -24,7 +25,20 @@ class ResourceTests(unittest.TestCase):
                 str(480 * 2**30), str(15 * 2**30)]
             self.assertEqual(resources._cpu(), {})
             self.assertEqual(resources._cpu()["cpu_percent"], 50)
-            self.assertEqual(resources._ram(), {"ram_total_gib": 480, "ram_gib": 15})
+            self.assertEqual(resources._ram(), {"ram_total_gib": 480, "ram_gib": 15, "ram_percent": 3.12})
+
+    def test_mounts_and_missing_system_disk(self):
+        size = 2**30
+        usage = [SimpleNamespace(total=50*size, used=30*size, free=19*size),
+                 PermissionError(), SimpleNamespace(total=240*size, used=60*size, free=180*size)]
+        with patch("resources_g1.shutil.disk_usage", side_effect=usage) as disk, \
+                patch("resources_g1.os") as system:
+            system.name = "posix"
+            data = resources._disk()
+        self.assertEqual(disk.call_args_list[-1].args, ("/dev/shm",))
+        self.assertEqual((data["disk_used_gib"], data["disk_free_gib"], data["disk_percent"]), (30, 19, 60))
+        self.assertEqual((data["shm_total_gib"], data["shm_percent"]), (240, 25))
+        self.assertNotIn("root_disk_percent", data)
 
     def test_gpus_keep_physical_ids_and_skip_missing_values(self):
         csv = "3, 50, 2048, 46080, 55, 199.42\n0, 0, 512, 46080, N/A, [Not Supported]\n"
@@ -33,6 +47,7 @@ class ResourceTests(unittest.TestCase):
             counters = resources._gpus()
         self.assertEqual(counters["gpu3_util"], 50)
         self.assertEqual(counters["gpu3_mem_gib"], 2)
+        self.assertEqual(counters["gpu3_mem_percent"], 4.44)
         self.assertEqual(counters["gpu0_total_gib"], 45)
         self.assertEqual(counters["gpu0_mem_gib"], 0.5)
         self.assertNotIn("gpu0_temp_c", counters)
@@ -49,7 +64,7 @@ class ResourceTests(unittest.TestCase):
                 path.write_text("cpu 30 0 40 20 20 0 0 0 10 0\n")
                 self.assertEqual(resources._cpu()["cpu_percent"], 60)
                 path.write_text("MemTotal: 2097152 kB\nMemAvailable: 524288 kB\n")
-                self.assertEqual(resources._ram(), {"ram_total_gib": 2, "ram_gib": 1.5})
+                self.assertEqual(resources._ram(), {"ram_total_gib": 2, "ram_gib": 1.5, "ram_percent": 75})
 
     def test_refresh_and_partial_failure(self):
         with patch.multiple(resources, _expires=0, _cached={}), \
@@ -119,6 +134,25 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(runs[0]["clips"][0]["kind"], "training")
         self.assertEqual({p["step"] for p in runs[0]["checkpoints"]}, {100})
         self.assertIn("当前最佳", [p["kind"] for p in runs[0]["checkpoints"]])
+
+    def test_resource_history_and_unverified_evaluations(self):
+        row = dict(robot="G1", step=40001, stage=4, global_fps=22000, overall_progress=66.67,
+                   shm_percent=65, root_disk_used_gib=8, disk_percent=55, ram_percent=38,
+                   gpu2_mem_percent=80, gpu3_peak_gib=36.5)
+        self.log.write_text(json.dumps(row))
+        for key, split, mode, checked in (("one", "full", "clean", False),
+                                          ("two", "sample", "clean", True),
+                                          ("three", "full", "push", True)):
+            folder = self.run / "evaluations" / key
+            folder.mkdir(parents=True)
+            (folder / "summary.json").write_text(json.dumps(dict(
+                split=split, mode=mode, step=40000, dataset_sha256="a"*64, best=True,
+                training_list_checked=checked, normalized_return=.99)))
+        item = dashboard.scan(self.root)[0][0]
+        row.pop("robot")
+        self.assertEqual(item["rows"], [row])
+        self.assertEqual(len(item["evaluations"]), 3)
+        self.assertFalse(any(e["verified"] or e["best"] or e["current_best"] for e in item["evaluations"]))
 
     def test_recovery_only_reads_configured_roots(self):
         base = self.root.parent / "state"
@@ -193,6 +227,27 @@ class DashboardTests(unittest.TestCase):
     def test_client_syntax(self):
         js = dashboard.PAGE.split("<script>")[1].split("</script>")[0]
         subprocess.run(["node", "--check"], input=js.encode(), check=True)
+        # Minimal DOM for the two displays. No browser or network requests.
+        prefix = """
+const assert=require('node:assert/strict');
+function element(){return {children:[],style:{},replaceChildren(){this.children=[]},
+   append(x){this.children.push(x)}}}
+const elements={};
+const document={createElement:element,querySelector(k){return elements[k]??=element()}};
+"""
+        checks = """
+hardware({gpu3_temp_c:50,shm_percent:25,shm_used_gib:60,shm_total_gib:240});
+assert.equal($('#devices').children.length,4);
+assert.ok(JSON.stringify($('#host')).includes('25%'));
+assert.ok(JSON.stringify($('#devices')).includes('温度 50'));
+assert.ok($('#hostInfo').textContent.includes('0、1、2'));
+scores([]);
+assert.ok(JSON.stringify($('#scores')).includes('尚无抽样结果'));
+scores([{step:40000,split:'full',mode:'clean',verified:true,current_best:true,
+         success_rate:99.9807,normalized_return:.94,clips:129514,failed:25}]);
+assert.ok(JSON.stringify($('#scores')).includes('99.9807%'));
+"""
+        subprocess.run(["node"], input=(prefix + js.split("const buttons=")[0] + checks).encode(), check=True)
 
 
 if __name__ == "__main__":
