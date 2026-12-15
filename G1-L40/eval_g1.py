@@ -199,7 +199,10 @@ def summarize(rows):
     if not rows:
         raise ValueError("Empty evaluation")
     failed = sum(r["failed"] for r in rows)
+    windows = sum(r["wm_windows"] for r in rows)
+    total = sum(r["wm_mse8"] * r["wm_windows"] for r in rows if r["wm_windows"])
     return dict(clips=len(rows), failed=failed, success_rate=1 - failed / len(rows),
+                wm_windows=windows, wm_mse8=total / windows if windows else None,
                 normalized_return=float(np.mean([r["normalized_return"] for r in rows])),
                 body_pos=float(np.mean([r["body_pos"] for r in rows])),
                 joint_pos=float(np.mean([r["joint_pos"] for r in rows])))
@@ -253,11 +256,11 @@ def load_actor(config, checkpoint, step, device):
     cfg = config["runner_cfg"]
     if cfg["representation"] != "gencoord" or cfg["actor_obs"] != "proprio":
         raise ValueError("This evaluator requires a GenCoord proprio policy")
-    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    state = (checkpoint if isinstance(checkpoint, dict)
+             else torch.load(checkpoint, map_location="cpu", weights_only=True))
     if state["iteration"] != step:
         raise ValueError("Snapshot iteration does not match the filename")
-    # Only the actor is used. We supply the goals ourselves, using the pinned
-    # MJLab observation group, so no learned dynamics or learner is built.
+    # The actor uses MJLab goals directly. Its export is independent of dynamics.
     specs = [TaskSpec(name, width, None) for name, width in (("motion", 640), ("velocity", 3))]
     actor = MultiEncoderAE(obs_dim=93, action_dim=29, task_specs=specs,
                            slot_mix={"motion": 1.0}, latent_dim=cfg["latent_dim"],
@@ -307,7 +310,43 @@ def save_reference(folder, env, command, clip, label, obs, goal, action):
         action=action[0].cpu().numpy())
 
 
-def rollout(env, actor, command, clips, labels, args, folder, step):
+class WorldModelMetric:
+    """Non-overlapping, open-loop predictions along executed simulator actions."""
+
+    def __init__(self, wm, cfg, context):
+        self.wm, self.context = wm, context
+        self.weights = {k: 1. / getattr(cfg, attr) ** 2
+                        for k, attr in wm.representation.LOSS_WEIGHT_CONFIG.items()}
+        self.actions = []
+
+    def record(self, full_state, action, pushed):
+        if not self.actions:
+            self.start = full_state.clone()
+            # Each clip receives at most one kick, including on the first transition.
+            self.previous_push = pushed.clone()
+        self.actions.append(action.clone())
+
+    def score(self, full_state, alive, pushed, totals):
+        import torch
+
+        if len(self.actions) < 8:
+            return
+        rep = self.wm.representation
+        state, aux = rep.represent(self.start), rep.extract_aux_state(self.start)
+        for action in self.actions:
+            aux, state = self.wm.dynamics(state, action, aux, self.context)
+        self.actions.clear()
+        pred = rep.loss_blocks(state, aux)
+        target = rep.loss_blocks(rep.represent(full_state), rep.extract_aux_state(full_state))
+        error = sum((v - target[k]).square().sum(-1) * self.weights[k] for k, v in pred.items())
+        error /= sum(v.shape[-1] for v in pred.values())
+        # alive is monotone and already excludes terminal steps and batch padding.
+        valid = alive & (pushed == self.previous_push)
+        totals[:, 0] += torch.where(valid, error, 0.)
+        totals[:, 1] += valid
+
+
+def rollout(env, actor, command, clips, labels, args, folder, step, wm, wm_cfg):
     import torch
     from supermimic.representations import extract_actor_goal
     from supermimic.tasks.task_spec import build_actor_obs_td
@@ -317,7 +356,8 @@ def rollout(env, actor, command, clips, labels, args, folder, step):
     n, device = len(clips), command.device
     obs, _ = env.reset()
     maximum = uw.step_dt * sum(max(0, r.weight) for r in uw.cfg.rewards.values())
-    sums = torch.zeros((size, 4), device=device)
+    sums = torch.zeros((size, 6), device=device)
+    metric = WorldModelMetric(wm, wm_cfg, wm.sim_context.read(uw))
     alive = torch.arange(size, device=device) < n
     failed = torch.zeros_like(alive)
     pushed = torch.zeros_like(alive)
@@ -347,6 +387,7 @@ def rollout(env, actor, command, clips, labels, args, folder, step):
                        if history is None else torch.cat((history[:, 1:], sensor[:, None]), 1))
             goal = extract_actor_goal(obs["goal"])
             action = actor(build_actor_obs_td({"motion": goal}, history))
+            metric.record(obs["full_state"], action, pushed)
             if t == 0 and folder:
                 save_reference(folder, env, command, clips[0], labels[0], obs, goal, action)
             if args.mode == "push" and t <= 150:
@@ -359,6 +400,7 @@ def rollout(env, actor, command, clips, labels, args, folder, step):
             sums[:, 0] += torch.where(alive, rew, 0.)
             failed |= alive & tm.terminated.bool() & ~tm.time_outs.bool()
             alive &= ~done.bool()
+            metric.score(obs["full_state"], alive, pushed, sums[:, 4:])
             if not alive.any():
                 break
     finally:
@@ -375,6 +417,7 @@ def rollout(env, actor, command, clips, labels, args, folder, step):
     return [dict(clip=name, frames=int(length) + 1, evaluated_steps=int(row[1]),
                  normalized_return=min(1.0, float(row[0]) / (maximum * int(length))),
                  body_pos=float(row[2] / row[1]), joint_pos=float(row[3] / row[1]),
+                 wm_windows=int(row[5]), wm_mse8=float(row[4] / row[5]) if row[5] else None,
                  failed=flag[0], pushed=flag[1])
             for name, length, row, flag in zip(labels, lengths, data, flags, strict=True)]
 
@@ -436,15 +479,17 @@ def evaluate(args):
         np.savez(seed, joint_names=lib.joints, fps=[50.], **lib.clip(ids[0]))
         os.environ.setdefault("MUJOCO_GL", "disable")
         import torch
+        state = torch.load(folder / "snapshot.pt", map_location="cpu", weights_only=True)
         if training is not None:
-            expected = torch.load(folder / "snapshot.pt", map_location="cpu",
-                                  weights_only=True).get("motion_sha256")
+            expected = state.get("motion_sha256")
             if not expected or expected != training.motion_sha256():
                 raise ValueError("训练库与快照记录的有序张量 SHA-256 不一致，拒绝选优或标记未见集")
         from mjlab.envs import ManagerBasedRlEnv
         from mjlab.rl import RslRlVecEnvWrapper
         from mjlab.utils.torch import configure_torch_backends
         from supermimic.evaluation.tracking import _eval_env_cfg
+        from supermimic.runners.run_config import load_runner_cfg
+        from supermimic.runners.supermimic_runner import build_world_model
 
         configure_torch_backends()
         torch.manual_seed(0)
@@ -452,10 +497,16 @@ def evaluate(args):
         cfg = _eval_env_cfg(TASK, [str(seed)])
         cfg.seed = 0
         cfg.scene.num_envs = batch_size
-        actor = load_actor(config, folder / "snapshot.pt", step, args.device)
+        runner_cfg = load_runner_cfg(config)
+        actor = load_actor(config, state, step, args.device)
         env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=cfg, device=args.device))
         rows, digests = [], {}
         try:
+            wm = build_world_model(runner_cfg, env, args.device)
+            wm.load_bundle(state["world_model"])
+            del state
+            wm.dynamics.eval().requires_grad_(False)
+            wm.representation.eval().requires_grad_(False)
             cmd = env.unwrapped.command_manager.get_term("motion")
             with torch.inference_mode():
                 for lo in range(0, len(ids), batch_size):
@@ -465,7 +516,7 @@ def evaluate(args):
                     for name, clip in zip(labels, clips, strict=True):
                         digests[name] = clip_digest(clip)
                     rows.extend(rollout(env, actor, cmd, clips, labels, args,
-                                        None if lo else folder, step))
+                                        None if lo else folder, step, wm, runner_cfg.wm))
                     print(f"[eval] {len(rows)}/{len(ids)} clips", flush=True)
         finally:
             env.close()

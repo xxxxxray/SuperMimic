@@ -70,6 +70,42 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(ev.result_dir(args).name, "4")
         self.assertEqual((self.root / "evaluations/2/snapshot.pt").read_text(), "2")
 
+    def test_wm_summary(self):
+        row = dict(failed=False, normalized_return=.7, joint_pos=.2, body_pos=.03,
+                   wm_mse8=None, wm_windows=0)
+        self.assertIsNone(ev.summarize([row])["wm_mse8"])
+        summary = ev.summarize([row, dict(row, wm_mse8=1., wm_windows=1),
+                                dict(row, wm_mse8=3., wm_windows=3)])
+        self.assertEqual(summary["wm_windows"], 4)
+        self.assertEqual(summary["wm_mse8"], 2.5)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "torch required")
+    def test_wm_eight_transitions(self):
+        import torch
+        rep = SimpleNamespace(
+            LOSS_WEIGHT_CONFIG={"state": "a", "root": "b"},
+            represent=lambda x: x[:, :2], extract_aux_state=lambda x: x[:, 2:],
+            loss_blocks=lambda s, r: {"state": s, "root": r})
+        wm = SimpleNamespace(representation=rep,
+                             dynamics=lambda s, a, r, ctx: (r + ctx, s + a))
+        with torch.inference_mode():
+            totals = torch.zeros(3, 2)
+            pushed = torch.zeros(3, dtype=torch.bool)
+            alive = ~pushed
+            m = ev.WorldModelMetric(wm, SimpleNamespace(a=2., b=4.), torch.ones(3, 1))
+            state = torch.zeros(3, 3)
+            for i in range(23):
+                m.record(state, torch.full((3, 2), i % 8 + 1.), pushed)
+                if i == 0:
+                    pushed[1] = True
+                if i == 7:
+                    alive[2] = False
+                state += torch.tensor([4., 4., 0.])
+                m.score(state, alive, pushed, totals)
+            # Predicted changes [36,36,8] vs [32,32,0] => normalized MSE 4.
+            # First kick invalidates one window, reset also excludes later windows.
+            self.assertEqual(totals.tolist(), [[8., 2.], [4., 1.], [0., 0.]])
+
     def test_native_observations(self):
         q = np.zeros(36)
         q[3] = 1
