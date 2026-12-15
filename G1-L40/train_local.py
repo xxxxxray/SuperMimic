@@ -27,23 +27,32 @@ class LocalRunner(supermimic_runner.SuperMimicRunner):
         from torch.utils.tensorboard import SummaryWriter
 
         robot = self.task_id.rsplit("-", 1)[1]
-        last = self.cfg.max_iterations - 1
+        last = self.cfg.max_iterations
         self.monitor = Monitor(log_dir, robot, SummaryWriter(str(log_dir), flush_secs=10),
                                last, self.cfg.world_size)
         self.assessments = Assessments(last, len(self.motion.motion_names))
-        self.capture = Capture(log_dir, robot, 1.0/self.env.unwrapped.step_dt,
-                               self.cfg.max_iterations - 1)
+        self.capture = Capture(log_dir, robot, 1.0/self.env.unwrapped.step_dt, last)
+        # The upstream console uses a zero-based index both in the heading
+        # and to calculate ETA. Only change the heading, keeping the ETA intact.
+        console = self.logger._build_console_log
+
+        def format_round(it, total_it, *args, **kwargs):
+            return console(it, total_it, *args, **kwargs).replace(
+                f"Learning iteration {it}/{total_it}", f"已完成 {it+1}/{total_it} 轮", 1)
+
+        self.logger._build_console_log = format_round
         log_module.wandb = SimpleNamespace(log=self._local_log)
 
     def _local_log(self, row, step):
         import torch
         peak = torch.cuda.max_memory_allocated(self.device) / 2**30
-        self.monitor.write(row, self._iteration, peak)
+        self.assessments.poll()
+        self.monitor.write(row, self._iteration + 1, peak)
 
     def step(self):
         collected = super().step()
         if self.capture:
-            self.capture.take(self._iteration, self.env.unwrapped, self.motion_cmd)
+            self.capture.take(self._iteration + 1, self.env.unwrapped, self.motion_cmd)
         return collected
 
     def on_snapshot(self, run, snapshot, step):

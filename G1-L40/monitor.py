@@ -9,6 +9,7 @@ import time
 
 import numpy as np
 import resources_g1
+from schedule_g1 import MILESTONES
 
 # Field on the Chinese page, source key, TensorBoard tag.
 METRICS = (
@@ -31,7 +32,7 @@ METRICS = (
     ("wm_lr", "Perf/wm_lr", "学习率/世界模型"),
     ("state_free_gib", "System/state_free_gib", "资源/续训目录剩余_GiB"),
     *[(k, k, tag) for k, tag in (
-        ("step", "进度/当前轮次"), ("total_steps", "进度/末轮编号"),
+        ("step", "进度/当前轮次"), ("total_steps", "进度/目标轮数"),
         ("progress", "进度/完成百分比"), ("eta_s", "进度/预计剩余_秒"),
         ("iter_s", "性能/每轮耗时_秒"), ("gpu_hours", "性能/累计训练卡时"),
         ("cpu_percent", "资源/CPU使用率"), ("ram_gib", "资源/已用内存_GiB"),
@@ -100,7 +101,7 @@ class Monitor:
         values = dict(row, elapsed_s=elapsed, step=step, gpu_gib=peak,
                       gpu_hours=self.world_size*elapsed/3600, **resources_g1.sample())
         if self.last is not None:
-            values.update(total_steps=self.last, progress=100*(step+1)/(self.last+1))
+            values.update(total_steps=self.last, progress=100*step/self.last)
         if self.previous and step > self.previous[0]:
             values["iter_s"] = (now-self.previous[1])/(step-self.previous[0])
             if self.last is not None:
@@ -141,6 +142,7 @@ class Capture:
         self.markers = set()
         if self.every:
             self.markers.add(last)
+            self.markers.update(k for k in MILESTONES if self.first <= k <= last)
         if self.every and last >= self.first:
             self.markers.update(range(self.every, last + 1, self.every))
             self.markers = {k for k in self.markers if k >= self.first}

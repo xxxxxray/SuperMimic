@@ -21,10 +21,11 @@ import traceback
 import numpy as np
 import torch
 import torch.distributed as dist
+from schedule_g1 import MAX_ROUNDS, MILESTONES, planned_rounds
 
 
 GIB = 1 << 30
-FORMAT = "supermimic-g1-a6ae3e2-v1"
+FORMAT = "supermimic-g1-a6ae3e2-v2"  # iteration counts completed rounds.
 
 
 @dataclass(frozen=True)
@@ -37,7 +38,7 @@ class Settings:
     eval_interval: int = 4000
     grad_limit: float = 10000.0
     min_free_gib: float = 1.0
-    milestones: tuple[int, ...] = (4000, 20000, 50000, 100000, 200000, 250000, 320000)
+    milestones: tuple[int, ...] = MILESTONES
 
     @classmethod
     def read(cls):
@@ -47,11 +48,12 @@ class Settings:
             if raw is not None:
                 values[key] = (tuple(int(i) for i in raw.split(",") if i.strip())
                                if key == "milestones" else type(default)(raw))
+        values["milestones"] = tuple(sorted(set(MILESTONES).union(values.get("milestones", ()))))
         cfg = cls(**values)
         for key, value in asdict(cfg).items():
             if key == "milestones":
-                if any(i < 1 for i in value):
-                    raise ValueError("MILESTONES must be positive")
+                if any(not 1 <= i <= MAX_ROUNDS for i in value):
+                    raise ValueError(f"MILESTONES 必须在 1 到 {MAX_ROUNDS} 之间")
             elif not math.isfinite(value) or (value < 0 if key == "eval_interval" else value <= 0):
                 raise ValueError(f"Invalid {key.upper()}")
         return cfg
@@ -239,9 +241,9 @@ def _assert_synced(r, *, optimizers=False):
 
     hashes = _phase(r.cfg.rank, digest)
     if len(set(hashes)) != 1:
-        raise RuntimeError(f"DDP weights DIVERGED at {r._iteration}: {hashes}")
+        raise RuntimeError(f"DDP weights DIVERGED at {r._iteration+1}: {hashes}")
     if r.cfg.world_size > 1 and r._is_main:
-        print(f"[DDP] step {r._iteration}: synchronized sha256={hashes[0]}", flush=True)
+        print(f"[DDP] step {r._iteration+1}: synchronized sha256={hashes[0]}", flush=True)
 
 
 def _tensors(obj, fields):
@@ -403,7 +405,7 @@ def _save_full(r, run, root, fingerprint, ratio, settings, elapsed):
 
     try:
         pieces = _phase(rank, write_shard)
-        manifest = dict(format=FORMAT, run=str(run), iteration=r._iteration,
+        manifest = dict(format=FORMAT, run=str(run), iteration=r._iteration+1,
                         fingerprint=fingerprint, wall_time_s=elapsed,
                         files={k: v for piece in pieces for k, v in piece.items()})
         _phase(rank, lambda: _commit(staging, root, run, manifest, settings.state_keep),
@@ -431,15 +433,14 @@ def _resolve(source, fingerprint, world_size):
 
 def _resume(r, source, fingerprint, ratio):
     folder, info = _resolve(source, fingerprint, r.cfg.world_size)
-    first = int(info["iteration"]) + 1
-    if first >= r.cfg.max_iterations:
-        raise ValueError(f"Resume starts at {first}. Increase LAST to at least {first}.")
+    completed = info["iteration"]
+    planned_rounds(r.cfg.max_iterations, completed)
     state = _read_bundle(folder / "shared.pt", info["files"]["shared.pt"])
     _restore_shared(r, state)
     del state
     name = f"rank-{r.cfg.rank}.pt"
     _restore_local(r, ratio, _read_bundle(folder / name, info["files"][name]))
-    return first, float(info["wall_time_s"]), str(folder)
+    return completed, float(info["wall_time_s"]), str(folder)
 
 
 def _publish(r, run, settings, elapsed):
@@ -452,7 +453,7 @@ def _publish(r, run, settings, elapsed):
 
 
 def _write_snapshot(r, run, settings, elapsed):
-    step = r._iteration
+    step = r._iteration + 1
     models = _model(r)
     _room(run, 2 * _size(models) + 32 * 2**20, settings.min_free_gib)
     folder = run / "snapshots"
@@ -597,6 +598,7 @@ def _record_setup(r, run):
     details = _read_json(path)
     revision = Path(__file__).parent / ".runtime/launcher-revision"
     details["local"] = dict(
+        milestones=list(MILESTONES), max_rounds=MAX_ROUNDS, counting="completed_rounds",
         num_envs=r.env.num_envs, world_size=r.cfg.world_size, gpus=os.getenv("SM_GPU_LIST"),
         launcher_sha=revision.read_text().strip() if revision.exists() else None,
         motion_sha256=r._motion_sha256, solver_iterations=r.env.unwrapped.sim.mj_model.opt.iterations,
@@ -627,17 +629,17 @@ def _loop(r, run, root, settings):
                   iterations=cfg.max_iterations, log=cfg.log_interval, save=cfg.save_interval)
     if any(item != launch for item in _gather(launch)):
         raise RuntimeError("DDP launch parameters or motion data DIVERGED")
-    first, elapsed = 0, 0.0
+    completed, elapsed = 0, 0.0
     if resume:
         results = _phase(rank, lambda: _resume(r, resume, fingerprint, ratio))
         if len(set(results)) != 1:
             raise RuntimeError("DDP recovery generations DIVERGED")
-        first, elapsed, source = results[0]
-        r._iteration = first - 1
+        completed, elapsed, source = results[0]
+        r._iteration = completed - 1
         _assert_synced(r, optimizers=True)
-        _event(run, rank, "resumed", source=source, next_iteration=first)
+        _event(run, rank, "resumed", source=source, next_iteration=completed+1)
         if getattr(r, "capture", None) is not None and hasattr(r.capture, "markers"):
-            r.capture.markers = {v for v in r.capture.markers if v >= first}
+            r.capture.markers = {v for v in r.capture.markers if v > completed}
     else:
         _assert_synced(r)
 
@@ -654,22 +656,22 @@ def _loop(r, run, root, settings):
 
     _phase(rank, check_capacity, main=True)
     probe = _Probe(r)
-    last = cfg.max_iterations - 1
+    last = cfg.max_iterations
     losses = {}
     collected = 0
     started = tick = time.monotonic()
     wm_time = policy_time = 0.0
     with probe.installed():
-        for step in range(first, cfg.max_iterations):
-            r._iteration = step
+        for step in planned_rounds(last, completed):
+            r._iteration = step - 1
             collected += r.step()
             env = r.env.unwrapped
             probe.check_values((env.sim.data.qpos.detach(), env.sim.data.qvel.detach(),
                                 env.reward_buf, r.action_manager.action))
-            scale = lr_scale(step, cfg.lr_schedule, cfg.lr_decay_iters, cfg.lr_final_ratio)
+            scale = lr_scale(r._iteration, cfg.lr_schedule, cfg.lr_decay_iters, cfg.lr_final_ratio)
             if cfg.lr_schedule != "constant":
                 set_lr_scale(r._all_optimizers(), scale)
-            for _ in range(ratio(step)):
+            for _ in range(ratio(r._iteration)):
                 if r.replay_buffer.num_transitions < cfg.wm.horizon:
                     continue
                 probe.stats.zero_()
@@ -683,13 +685,12 @@ def _loop(r, run, root, settings):
                 policy_time += time.monotonic() - before
                 probe.record(losses)
 
-            complete = step == last
-            full = complete or (step > 0 and step % settings.state_interval == 0)
-            snapshot = (complete or step in settings.milestones or
-                        (step > 0 and (step % cfg.save_interval == 0 or
-                                       (settings.eval_interval and step % settings.eval_interval == 0))))
-            log = step % cfg.log_interval == 0 or snapshot or full
-            sync = full or snapshot or (step > 0 and step % settings.sync_interval == 0)
+            boundary = step == last or step in MILESTONES
+            full = boundary or step % settings.state_interval == 0
+            snapshot = (boundary or step in settings.milestones or step % cfg.save_interval == 0
+                        or (settings.eval_interval and step % settings.eval_interval == 0))
+            log = step == 1 or step % cfg.log_interval == 0 or snapshot or full
+            sync = full or snapshot or step % settings.sync_interval == 0
             if log or sync or step % settings.check_interval == 0:
                 probe.verify(settings.grad_limit)
             if sync:
@@ -702,7 +703,7 @@ def _loop(r, run, root, settings):
                     losses.update({"Perf/lr_scale": scale,
                                    "System/disk_free_gib": _room(run, 0, settings.min_free_gib),
                                    "System/state_free_gib": _room(root, 0, settings.min_free_gib)})
-                    r.logger.log(it=step // cfg.log_interval, total_it=last // cfg.log_interval + 1,
+                    r.logger.log(it=r._iteration, total_it=last,
                                  collect_time=now - tick - wm_time - policy_time,
                                  wm_learn_time=wm_time, policy_learn_time=policy_time,
                                  loss_dict=losses, num_collected_steps=collected)
@@ -723,6 +724,7 @@ def _loop(r, run, root, settings):
 
 def run_reliable(r):
     """Run only from LocalRunner.run(), after the original launcher initialized DDP."""
+    planned_rounds(r.cfg.max_iterations)  # guard direct Python calls as well as g1.sh
     rank = r.cfg.rank
     run = Path("logs")
     try:
@@ -738,7 +740,7 @@ def run_reliable(r):
         # Never turn a partially applied or invalid update into a resume point.
         with suppress(Exception):
             run.mkdir(exist_ok=True)
-            _event(run, rank, _error_kind(exc), iteration=getattr(r, "_iteration", None),
+            _event(run, rank, _error_kind(exc), iteration=getattr(r, "_iteration", -1)+1,
                    error=repr(exc), traceback=traceback.format_exc(),
                    recovery=str(run / "recovery.json") if (run / "recovery.json").exists() else None)
         raise

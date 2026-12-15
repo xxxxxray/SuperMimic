@@ -128,7 +128,7 @@ class DashboardTests(unittest.TestCase):
         pointer.write_text(json.dumps(dict(iteration=100, path=str(state))))
         files = {"shared.pt": {"size": 4}, "rank-0.pt": {"size": 4}}
         (state / "manifest.json").write_text(json.dumps(
-            dict(format="supermimic-g1-a6ae3e2-v1", iteration=100,
+            dict(format="supermimic-g1-a6ae3e2-v2", iteration=100,
                  run=str(self.run), files=files)))
         for file in files:
             (state / file).write_bytes(b"data")
@@ -174,6 +174,10 @@ class DashboardTests(unittest.TestCase):
 
                 with patch.object(dashboard, "sample", return_value={"cpu_percent": 75}):
                     self.assertEqual(json.loads(request("/api/resources")), {"cpu_percent": 75})
+                page = request("/").decode()
+                self.assertEqual(page.count('<li data-round='), 4)
+                self.assertIn("60,000 轮", page)
+                self.assertIn("评估是否接近 SONIC", page)
                 self.assertEqual(json.loads(request("/api/runs"))[0]["name"], "demo")
                 self.assertEqual(json.loads(request("/api/previews")), ["G1"])
                 self.assertEqual(request("/previews/G1.mp4", 206, headers={"Range": "bytes=2-4"}), b"234")

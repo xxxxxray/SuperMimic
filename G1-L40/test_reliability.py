@@ -66,7 +66,7 @@ def fixture():
     fake_opt_state = State(torch.tensor([42.]))
     fake_opt_state.param_groups = [{"lr_t": torch.tensor(0.002), "lr": 0.001}]
     return Box(cfg=Box(rank=0, world_size=1, max_iterations=20), _is_main=True,
-               _iteration=5, device="cpu", _pending_norm_updates=[],
+               _iteration=4, device="cpu", _pending_norm_updates=[],
                env=Box(unwrapped=env), replay_buffer=buf, _sampler=sampler, motion_cmd=cmd,
                logger=logger, _sim_history=torch.ones((2, 3, 2)),
                _wm=Box(bundle=wm.state_dict, load_bundle=wm.load_state_dict),
@@ -120,8 +120,9 @@ class CheckpointTests(unittest.TestCase):
         ratio = Box(_prev=None)
         api = Box(RecomputeLevel=Box(set_const=1))
         with patch.dict(sys.modules, {"mjlab.managers.event_manager": api}):
-            first, elapsed, _ = rel._resume(runner, self.run, self.fingerprint, ratio)
-        self.assertEqual((first, elapsed, ratio._prev), (6, 3.7, 3.75))
+            completed, elapsed, _ = rel._resume(runner, self.run, self.fingerprint, ratio)
+        self.assertEqual((completed, elapsed, ratio._prev), (5, 3.7, 3.75))
+        self.assertEqual(rel.planned_rounds(20, completed).start, 6)
         self.assertEqual((runner._sampler._step, runner.replay_buffer._step), (3, 2))
         self.assertEqual(list(runner.logger.rewbuffer), [1.])
         self.assertEqual(expected, (random.random(), float(np.random.rand()), torch.rand(1).item()))
@@ -147,20 +148,20 @@ class CheckpointTests(unittest.TestCase):
 
     def test_failed_generation_preserves_last_committed_state(self):
         self.save()
-        self.r._iteration = 6
+        self.r._iteration = 5
         with patch.object(rel, "_bundle_file", side_effect=OSError(28, "disk full")):
             with self.assertRaises(OSError):
                 self.save()
         self.assertEqual(rel._resolve(self.run, self.fingerprint, 1)[1]["iteration"], 5)
         self.assertEqual([p.name for p in self.root.iterdir()], ["it0000005"])
         self.save()
-        self.r._iteration = 7
+        self.r._iteration = 6
         self.save()
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["it0000006", "it0000007"])
 
     def test_corrupt_replay_cannot_advance_recovery_pointer(self):
         self.save()
-        self.r._iteration = 6
+        self.r._iteration = 5
         self.r.replay_buffer._storage["state"][0, 0] = float("nan")
         with self.assertRaisesRegex(FloatingPointError, "non-finite"):
             self.save()
@@ -201,13 +202,27 @@ class CheckpointTests(unittest.TestCase):
         best = self.run / "best.pt"
         best.write_bytes(b"validated")
         for iteration in range(5, 8):
-            self.r._iteration = iteration
+            self.r._iteration = iteration - 1
             rel._publish(self.r, self.run, self.cfg, 4.1)
         self.assertEqual(self.calls, [5, 6, 7])
         self.assertTrue(torch.equal(initial_rng, torch.get_rng_state()))
         self.assertEqual(best.read_bytes(), b"validated")
         snaps = sorted(p.name for p in (self.run / "snapshots").iterdir())
         self.assertEqual(snaps, ["it0000005.pt", "it0000007.pt"])
+
+    def test_60k_checkpoint_labels_retention_and_stop(self):
+        cfg = rel.Settings(snapshot_keep=1, min_free_gib=.001)
+        for done in (1000, 4000, 10000, 12000, 40000, 44000, 60000):
+            self.r._iteration = done - 1
+            rel._publish(self.r, self.run, cfg, 1.0)
+        expected = {f"it{n:07d}.pt" for n in (1000, 10000, 40000, 44000, 60000)}
+        self.assertEqual({p.name for p in (self.run/"snapshots").glob("*.pt")}, expected)
+        self.assertEqual(rel._read_json(self.run/"latest.json")["iteration"], 60000)
+        self.save()
+        self.r.cfg.max_iterations = 60000
+        self.assertEqual(rel._read_json(self.run/"recovery.json")["iteration"], 60000)
+        with self.assertRaises(ValueError):
+            rel._resume(self.r, self.run, self.fingerprint, self.ratio)
 
     def test_finite_and_gradient_guards(self):
         probe = rel._Probe(self.r)
@@ -250,7 +265,7 @@ class CheckpointTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rel.Settings.read()
         with patch.dict(os.environ, {"MILESTONES": "500,800", "EVAL_INTERVAL": "0"}, clear=True):
-            self.assertEqual(rel.Settings.read().milestones, (500, 800))
+            self.assertEqual(rel.Settings.read().milestones, (500, 800, *rel.MILESTONES))
 
 
 if __name__ == "__main__":

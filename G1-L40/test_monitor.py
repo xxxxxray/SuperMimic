@@ -14,9 +14,24 @@ from tensorboard.backend.event_processing.event_accumulator import EventAccumula
 from dashboard import scan
 from monitor import Capture, Monitor
 from assessment import Assessments
+from schedule_g1 import MILESTONES, MAX_ROUNDS, planned_rounds
 
 
 class MonitorTests(unittest.TestCase):
+    def test_round_cap_and_stage_lengths(self):
+        self.assertEqual(MILESTONES, (1000, 10000, 40000, 60000))
+        self.assertEqual(MAX_ROUNDS, 60000)
+        segments = [planned_rounds(end, start)
+                    for start, end in zip((0, *MILESTONES), MILESTONES)]
+        self.assertEqual(list(map(len, segments)), [1000, 9000, 30000, 20000])
+        self.assertEqual([x for segment in segments for x in segment], list(range(1, 60001)))
+        for target, done in [(0,0), (60001,0), (60000,60000), (1000,1001), (60000,-1)]:
+            with self.assertRaises(ValueError):
+                planned_rounds(target, done)
+        with patch.dict("os.environ", VIDEO_FIRST="1000", VIDEO_EVERY="4000", VIDEO_SECONDS="10"):
+            cap = Capture(".", "G1", 50, 60000)
+            self.assertEqual(cap.markers, {1000, 10000, *range(4000, 60001, 4000)})
+
     def test_independent_reports_and_progress(self):
         with TemporaryDirectory() as tmp, patch("monitor.resources_g1.sample", return_value={"gpu3_util": 25}):
             folder = Path(tmp)
@@ -34,6 +49,7 @@ class MonitorTests(unittest.TestCase):
             logs = [json.loads(x) for x in (folder/"metrics.jsonl").read_text().splitlines()]
             self.assertEqual(logs[0]["gpu3_util"], 25)
             self.assertEqual(logs[0]["policy_loss"], -.2)
+            self.assertAlmostEqual(logs[0]["progress"], 1000/99)
             self.assertEqual(logs[1]["progress"], 100)
             self.assertEqual(logs[1]["eta_s"], 0)
             event = EventAccumulator(tmp).Reload()
@@ -46,18 +62,34 @@ class MonitorTests(unittest.TestCase):
                 patch("assessment.subprocess.Popen") as proc:
             proc.return_value.poll.return_value = 0
             proc.return_value.wait.return_value = 0
-            ev = Assessments(319999, 129543)
-            for step in (1000, 4000, 40000, 319999):
+            ev = Assessments(60000, 129543)
+            for step in (1000, 4000, 10000, 40000, 60000):
                 ev.on_snapshot(Path(tmp), Path(f"it{step:07d}.pt"), step)
-            self.assertEqual(proc.call_count, 2)
+            self.assertEqual(proc.call_count, 4)
             ev.finish(True)
             calls = proc.call_args_list
-            self.assertEqual(len(calls), 3)
-            self.assertIn("sample", calls[0].args[0])
+            self.assertEqual(len(calls), 5)
+            for call in calls[:3]:
+                self.assertIn("sample", call.args[0])
             self.assertNotIn("WORLD_SIZE", calls[0].kwargs["env"])
-            for call in calls[1:]:
+            for call in calls[3:]:
                 self.assertIn("full", call.args[0])
                 self.assertIn("--train-motion-file", call.args[0])
+
+    def test_busy_evaluator_preserves_milestones(self):
+        with TemporaryDirectory() as tmp, patch.dict("os.environ", EVAL_GPU="3", MOTION="demo",
+                EVAL_INTERVAL="4000", FULL_EVAL_INTERVAL="0"), patch("assessment.subprocess.Popen") as proc:
+            proc.return_value.poll.return_value = None
+            proc.return_value.wait.return_value = 0
+            ev = Assessments(MAX_ROUNDS, 129543)
+            for step in (1000, 4000, 10000, 40000, 60000):
+                ev.on_snapshot(Path(tmp), Path(f"it{step:07d}.pt"), step)
+            self.assertEqual(proc.call_count, 1)
+            ev.finish(True)
+            self.assertEqual(len(proc.call_args_list), 4)
+            for call, step in zip(proc.call_args_list, MILESTONES):
+                self.assertIn(f"it{step:07d}.pt", call.args[0])
+                self.assertIn("full" if step >= 40000 else "sample", call.args[0])
 
     def test_paired_reference(self):
         model = SimpleNamespace(njnt=30, jnt_qposadr=[0]+list(range(7,36)),

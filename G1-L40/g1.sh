@@ -21,8 +21,12 @@ if [[ "${BONES:-0}" == 1 ]]; then
   motion=${MOTION:-"$here/data/bones_seed/packed_final"}
 fi
 task="SuperMimic-GenCoord-G1"
+target_args=()
+if [[ -v LAST ]]; then target_args=(--target "$LAST"); fi
 
 case "$mode" in
+  plan)
+    exec "$bin/python" "$here/schedule_g1.py" "${target_args[@]}" ;;
   setup)
     py=${PYTHON313:-/opt/conda/bin/python}
     "$py" -c 'import sys; assert sys.version_info[:2] == (3, 13), "need Python 3.13"'
@@ -80,7 +84,7 @@ case "$mode" in
     exec "$bin/python" "$here/eval_g1.py" "$@" ;;
   smoke|train)
     [[ "${SM_TRAIN_APPROVAL:-}" == '开始训练' ]] || fail '尚未获得明确训练授权，已退出。' ;;
-  *) echo '用法 bash g1.sh setup | convert | prepare | check | nccl | board | eval | export | replay'
+  *) echo '用法 bash g1.sh plan | setup | convert | prepare | check | nccl | board | eval | export | replay'
      echo '训练与试训均需单独授权。详见中文操作说明。'
      exit 2 ;;
 esac
@@ -102,7 +106,7 @@ if [[ "$mode" == smoke ]]; then
   envs=512; buffer=256; last=1000; save=1000
 else
   envs=${ENVS:-2048}; buffer=${BUFFER:-1000}; save=${SAVE:-4000}
-  if [[ "${BONES:-0}" == 1 ]]; then last=${LAST:-319999}; else last=${LAST:-40000}; fi
+  last=$("$bin/python" "$here/schedule_g1.py" --count-only "${target_args[@]}")
 fi
 for value in "$envs" "$buffer" "$last" "$save"; do
   [[ "$value" =~ ^[1-9][0-9]*$ ]] || fail '轮次、规模和容量必须为正整数'
@@ -123,7 +127,7 @@ cmd=("$bin/python" -u -m torch.distributed.run --standalone --nproc-per-node "$n
      "$here/train_local.py" "$task"
      --motion-file "$motion" --num-envs "$envs" --env.seed "${SEED:-0}"
      --runner.run-name "$name" --runner.actor-obs proprio --runner.history-length 10
-     --runner.max-iterations "$((last+1))" --runner.save-interval "$save"
+     --runner.max-iterations "$last" --runner.save-interval "$save"
      --runner.buffer-size "$buffer" --runner.wm.batch-size "$((envs/2))"
      --runner.policy.batch-size "$envs" --runner.wm.lr "${LR:-$lr}" --runner.policy.lr "${LR:-$lr}"
      --runner.clean-action-frac "${CLEAN_ACTION_FRAC:-0.0}")

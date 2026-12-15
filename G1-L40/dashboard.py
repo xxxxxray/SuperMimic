@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from resources_g1 import sample
+from schedule_g1 import STAGES
 
 
 FIELDS = frozenset((
@@ -173,7 +174,7 @@ def recovery(root, folder):
         return result
     manifest = metadata(base, state / "manifest.json")
     files = manifest.get("files")
-    if (manifest.get("format") != "supermimic-g1-a6ae3e2-v1" or manifest.get("iteration") != step
+    if (manifest.get("format") != "supermimic-g1-a6ae3e2-v2" or manifest.get("iteration") != step
             or manifest.get("run") != str(folder) or not isinstance(files, dict) or len(files) < 2):
         return result
     names = {"shared.pt"} | {f"rank-{i}.pt" for i in range(len(files) - 1)}
@@ -326,6 +327,12 @@ select:disabled{cursor:default}
 section,.live{margin-bottom:15px}
 #message{margin:8px 0 12px;overflow-wrap:anywhere}
 #empty{padding:20px 0 4px}
+#plan{margin-top:16px}
+#stages{list-style:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(228px,100%),1fr));gap:10px;padding:0;margin:8px 0 0}
+#stages li{background:white;border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+#stages b{font-size:17px}
+#stages li[data-phase="current"]{border-color:var(--ink);background:#f2fbf8}
+#stages li[data-phase="reached"] small,#stages li[data-phase="current"] small{color:var(--ink);font-weight:600}
 #progress{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,2fr);gap:12px}
 .progress{background:#104940;color:white;border:0;display:flex;justify-content:center;flex-direction:column;gap:6px}
 .progress p,.progress small{color:#d5faf5}
@@ -391,6 +398,10 @@ details p{margin-top:6px}
  <section id="empty" hidden>
   <h2>暂无 G1 训练记录</h2>
   <p>写入第一条日志后，训练进度、任务对比、曲线和检查点会自动显示。</p>
+ </section>
+ <section id="plan">
+  <div class="row"><h2>累计训练计划</h2><small>按当前任务已记录的轮次标记，评测结果单独查看</small></div>
+  <ol id="stages">__STAGE_LIST__</ol>
  </section>
  <section id="overview" hidden>
   <p id="message"></p>
@@ -660,6 +671,17 @@ function draw(){
  selected=[item,other].filter(Boolean);
  $('#overview').hidden=$('#training').hidden=!item;
  $('#empty').hidden=Boolean(item);
+ const point=item?.rows.at(-1);
+ let next=true;
+ for(const entry of document.querySelectorAll('#stages li')){
+  const target=Number(entry.dataset.round);
+  const reached=point && point.step>=target;
+  const inRange=point && (!point.total_steps || point.total_steps>=target);
+  const current=!reached && inRange && next;
+  if(current)next=false;
+  entry.dataset.phase=reached?'reached':current?'current':'pending';
+  entry.querySelector('small').textContent=reached?'已到达':current?'下一节点':!point?'计划':inRange?'待到达':'本次范围外';
+ }
  videos();
  if(!item)return;
  const d=item.rows.at(-1);
@@ -712,7 +734,10 @@ async function resources(){
  setTimeout(resources,10000);
 }
 refresh();resources();
-</script></html>"""
+</script></html>""".replace("__STAGE_LIST__", "".join(
+    f'<li data-round="{step}"><div class="row"><b>{step:,} 轮</b><small>计划</small></div>'
+    f'<p>{goal}</p></li>' for step, goal in STAGES.items()
+))
 
 
 if __name__ == "__main__":

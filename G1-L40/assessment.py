@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import time
+from schedule_g1 import FULL_EVAL_STAGES, MILESTONES
 
 
 class Assessments:
@@ -19,20 +20,27 @@ class Assessments:
             raise ValueError("全量评测间隔应为常规评测间隔的整数倍，设为 0 则仅在末轮做全量")
         self.gpu = os.environ["EVAL_GPU"]
         self.active = self.final = None
+        self.deferred = []
 
     def on_snapshot(self, run, snapshot, step):
         if not self.period:
             return
-        full = (step == self.last or self.count <= self.limit or
+        milestone = step in MILESTONES
+        full = (step in FULL_EVAL_STAGES or (step == self.last and not milestone)
+                or self.count <= self.limit or
                 (self.full_period and step % self.full_period == 0))
         if step == self.last:
             # Run after the distributed loop, outside any barrier.
-            self.final = (run, snapshot, True)
+            self.final = (run, snapshot, bool(full))
             return
-        if not step or (step % self.period and not (self.full_period and step % self.full_period == 0)):
+        if not step or (not milestone and step % self.period):
             return
         self.poll()
         if self.active:
+            if milestone:
+                self.deferred.append((run, snapshot, bool(full)))
+                self.log(run, f"保留第 {step} 轮评测，待当前评测完成后执行。")
+                return
             self.log(run, f"第 {step} 轮跳过独立评测，上一次评测仍在运行。可对保留的快照补测。")
             return
         self.launch(run, snapshot, bool(full))
@@ -77,11 +85,16 @@ class Assessments:
             if code is not None:
                 self.active = None
                 self.log(run, f"评测退出码 {code}，详见 {path.name}")
+        if not self.active and self.deferred:
+            self.launch(*self.deferred.pop(0))
 
     def finish(self, complete):
-        if not complete and self.active:
-            self.active[0].terminate()
-        self.poll(wait=True)
-        if complete and self.final:
-            self.launch(*self.final)
+        if not complete:
+            self.deferred.clear()
+            if self.active:
+                self.active[0].terminate()
+        elif self.final:
+            self.deferred.append(self.final)
+            self.final = None
+        while self.active or self.deferred:
             self.poll(wait=True)
