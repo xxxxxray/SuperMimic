@@ -22,10 +22,7 @@ from monitor import Monitor
 
 
 def main(source):
-    robot = os.environ["ROBOT"]
-    if robot == "PM01":
-        from pm01_task import register_pm01
-        register_pm01(os.environ["PM01_XML"])
+    robot = "G1"
     directory = Path(".runtime") / "checks"
     directory.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=robot+"-", dir=directory))
@@ -42,7 +39,7 @@ def main(source):
         actor = build_actor(runner_cfg, wm, device)
         actor.eval()
         obs = env.get_observations()
-        dim = {"G1": 29, "PM01": 24}[robot]
+        dim = 29
         assert env.num_actions == dim and obs["actor"].shape == (2, 6+dim*3)
         assert all(torch.isfinite(obs[k]).all() for k in ("full_state", "actor", "goal"))
         assert abs(env.unwrapped.step_dt - 0.02) < 1e-6

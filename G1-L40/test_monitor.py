@@ -18,17 +18,21 @@ class MonitorTests(unittest.TestCase):
     def test_chinese_metrics(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            for robot in ("G1", "PM01"):
-                folder = root / robot / "demo"
-                sink = Monitor(folder, robot, SummaryWriter(str(folder)))
+            for run in ("demo", "repeat"):
+                folder = root / "SuperMimic-GenCoord-G1" / run
+                sink = Monitor(folder, "G1", SummaryWriter(str(folder)))
                 sink.write({"Train/mean_reward": 3.0, "Policy/reward": 1.25,
                             "Metrics/motion/error_body_pos": 0.1,
                             "Metrics/motion/error_joint_pos": 0.2}, 20, 1.0)
                 sink.close()
                 event = EventAccumulator(str(folder)).Reload()
                 self.assertEqual(event.Scalars("训练/平均回合回报")[0].step, 20)
+            unrelated = root / "other" / "demo"
+            unrelated.mkdir(parents=True)
+            (unrelated / "metrics.jsonl").write_text('{"robot":"other","step":1}\n', encoding="utf-8")
             rows, clips = scan(root)
-            self.assertEqual({run["robot"] for run in rows}, {"G1", "PM01"})
+            self.assertEqual(len(rows), 2)
+            self.assertEqual({run["robot"] for run in rows}, {"G1"})
             self.assertEqual(rows[0]["rows"][0]["body_pos"], 0.1)
             self.assertFalse(clips)
 

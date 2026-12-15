@@ -72,8 +72,8 @@ def render(model_path, trace_path, output):
     with np.load(trace_path, allow_pickle=False) as trace:
         poses, resets, steps = trace["qpos"], trace["reset"], trace["steps"]
         robot = str(trace["robot"].item())
-        if trace["fps"].item() != 50 or robot not in ("G1", "PM01"):
-            raise ValueError("Expected a 50 Hz G1 or PM01 trace")
+        if trace["fps"].item() != 50 or robot != "G1":
+            raise ValueError("Expected a 50 Hz G1 trace")
     count = len(poses)
     if (count == 0 or poses.shape != (count, model.nq) or not np.isfinite(poses).all()
             or resets.shape != (count,) or resets.dtype != np.bool_

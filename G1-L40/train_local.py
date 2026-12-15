@@ -56,9 +56,8 @@ def keep_local(files):
 
 
 if __name__ == "__main__":
-    if os.environ.get("ROBOT") == "PM01":
-        from pm01_task import register_pm01
-        register_pm01(os.environ["PM01_XML"])
+    if os.environ.get("ROBOT", "G1") != "G1":
+        raise SystemExit("Only Unitree G1 is supported")
     supermimic_runner.log_model_artifact = keep_local
     train.SuperMimicRunner = LocalRunner
     if sys.argv[1:2] == ["eval"]:

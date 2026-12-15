@@ -1,11 +1,8 @@
-# SuperMimic 双机器人训练指南
+# SuperMimic 宇树 G1 训练指南
 
-这套启动工具面向宇树 G1 和众擎 PM01 教育版的平地全身动作跟踪。每台机器人分别训练世界模型、策略网络和价值网络。可以共用代码和 GPU 主机，各自使用匹配的机器人模型、动作和检查点。
+本仓库使用 `SuperMimic-GenCoord-G1` 任务训练宇树 G1 在平地上跟踪全身参考动作。仿真模型有 29 个可控关节，每帧本体观测为 93 维。训练时交替更新世界模型、策略网络和价值网络。
 
-| 任务 | 模型与动作 | 推荐 GPU | 每帧本体观测 |
-| --- | --- | --- | --- |
-| `SuperMimic-GenCoord-G1` | G1 的 29 个关节，先用 LAFAN1 跑步 | 0、1 | 93 维 |
-| `SuperMimic-GenCoord-PM01` | PM01 EDU 串联模型的 24 个关节，含头部偏航，先用众擎舞蹈 | 2、3 | 78 维 |
+建议先用单卡和一段 LAFAN1 跑步动作检查流程，再用单卡或双卡训练全部 40 段 LAFAN1。需要扩大动作覆盖范围时，再准备 BONES-SEED。
 
 **训练需要单独启动。** 安装、转换数据、预检和打开看板均不会训练。准备阶段没有训练好的策略。下文的轮次、批量和录像频率是可修改的实验起点。
 
@@ -31,10 +28,10 @@
 
 ## 实现与硬件
 
-[作者开源版](https://github.com/HybridRobotics/supermimic/tree/278681ec185fe031a30c63b17cd6ca0eb9102f1b)有两种 G1 表示。该版训练入口按单设备创建环境。此处固定使用[第三方多卡复现](https://github.com/Camtrixxx/SuperMimic/tree/a6ae3e2fb5231b0f1b99eb8d70c4cb1e2b8ba6c5)及其锁定的 [MJLab](https://github.com/HybridRobotics/mjlab_research/tree/dd51a9fcc98791a2f0b018b3c7f71a3eefd5ecdd)，在外层添加 PM01、录像和中文监控。复现版使用 Muon 与 Adam，支持 NCCL 梯度同步、离线评测和本地快照。不要把不同版本的 `mjlab`、动作接口和权重混用。
+[作者开源版](https://github.com/HybridRobotics/supermimic/tree/278681ec185fe031a30c63b17cd6ca0eb9102f1b)有两种 G1 表示。该版训练入口按单设备创建环境。此处固定使用[第三方多卡复现](https://github.com/Camtrixxx/SuperMimic/tree/a6ae3e2fb5231b0f1b99eb8d70c4cb1e2b8ba6c5)及其锁定的 [MJLab](https://github.com/HybridRobotics/mjlab_research/tree/dd51a9fcc98791a2f0b018b3c7f71a3eefd5ecdd)，另加训练录像和中文监控。复现版使用 Muon 与 Adam，支持 NCCL 梯度同步、离线评测和本地快照。不要把不同版本的 `mjlab`、动作接口和权重混用。
 
 - 推荐 Linux x86_64，NVIDIA 驱动、Python 3.13、Git、FFmpeg（libx264）及 EGL。使用单独虚拟环境，锁定 PyTorch 2.14.1+cu126、MuJoCo 和 MuJoCo Warp 3.16.0。已有 Isaac Sim、Isaac Lab、ROS 2 可保留。
-- 4 张 L40 可分为两组。每个进程各自占用一张卡的显存。复现作者在 A100 上记录的 LAFAN1 与 BONES 峰值分别约 20.9、33.7 GB，见[实验记录](https://github.com/Camtrixxx/SuperMimic/blob/main/docs/repro/PROGRESS.md)。L40 需要独立测量。作者仓库[一个较早版本](https://github.com/HybridRobotics/supermimic/commit/726b481b4e679ab0e1fccdf82e791962d5157f13)的全量 GenCoord 峰值达 64,056 MiB，显存需求与代码版本、数据量和批量相关。
+- 启动器默认使用单张 L40。双卡训练时每个进程独占一张卡，各自加载动作库和模型，显存需按单卡估算。复现作者在 A100 上记录的 LAFAN1 与 BONES 峰值分别约 20.9、33.7 GB，见[实验记录](https://github.com/Camtrixxx/SuperMimic/blob/main/docs/repro/PROGRESS.md)。L40 需要独立测量。作者仓库[一个较早版本](https://github.com/HybridRobotics/supermimic/commit/726b481b4e679ab0e1fccdf82e791962d5157f13)的全量 GenCoord 峰值达 64,056 MiB，显存需求与代码版本、数据量和批量相关。
 - 56 核、480 GiB 内存适合数据转换和并发实验。50 GB 数据盘优先用于小样本和 LAFAN1。完整 BONES 流程会同时存放 23.5 GB 的 G1 压缩包、解压数据、转换结果、约 13 GB 的打包数组和快照。建议另备约 150–200 GB 可用空间，具体以文件实际大小为准。
 
 ## 准备环境和动作
@@ -46,7 +43,7 @@ cd G1-L40
 PYTHON313=/opt/conda/bin/python bash g1.sh setup
 ```
 
-### G1
+### 准备 LAFAN1 跑步样例和完整动作库
 
 使用 [G1 LAFAN1](https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset/tree/main/g1) 的 30 Hz CSV。每行依次是根部位置、XYZW 四元数和 29 个关节角。脚本重采样到 50 Hz，计算速度，输出 WXYZ 四元数和具名关节。若服务器无法访问 Hugging Face，可在能访问的电脑上运行下载脚本，再把 `data/csv` 复制到服务器。请遵守[原始数据许可](https://github.com/ubisoft/ubisoft-laforge-animation-dataset)。
 
@@ -60,40 +57,30 @@ python3 fetch_lafan.py --all
   --output-dir data/lafan40 --input-fps 30 --workers 8
 ```
 
-### PM01 教育版
-
-使用[众擎官方 SDK 模型](https://github.com/engineai-robotics/engineai_robotics_native_sdk/tree/6065bb219e3c15cbf93ab240fcfd737d6f007816/assets/resource/robot/pm01_edu)和[官方舞蹈动作](https://github.com/engineai-robotics/engineai_rl_lab/tree/c53f7ec614e34f1ea514cefb935894082f3d4c2a/datasets/tracking/pm01)。适配层以 `LINK_BASE` 为根，配置 13 个跟踪刚体、足部碰撞、IMU 和位置执行器。官方 Isaac Lab 输出按刚体保存，关节顺序也与 MJCF 不同。转换器按名称重新排列 24 个关节。缺少头部关节的版本需要另做适配。
-
-```bash
-bash g1.sh pm01
-# 已有官方动作时，改用 bash g1.sh pm01 /absolute/path/to/dance.csv
-```
-
-两台机器人都要扩充动作时，可从相同的人体原始动作分别做运动重定向。PM01 可参考[众擎 GMR](https://github.com/engineai-robotics/GMR)。检查足底、髋高、关节极限和根姿态，禁止简单截断 G1 的关节列。PM01 适配及控制参数仅供仿真实验，未经实体机验证。
+如果使用自采人体动作，先重定向到 G1 的 29 个关节，再核对关节顺序、足底接触、髋高、关节极限和根姿态。
 
 ## 无训练预检
 
 ```bash
-GPUS=0 ROBOT=G1 bash g1.sh check
-GPUS=2 ROBOT=PM01 bash g1.sh check
+GPUS=0 bash g1.sh check
+# 计划使用双卡时，再检查两张卡之间的通信
 GPUS=0,1 bash g1.sh nccl
-GPUS=2,3 bash g1.sh nccl
 ```
 
 预检只创建两个仿真环境、重置、检查观测和网络维度、验证 TensorBoard 事件读写，再把参考姿态渲染为短视频。通信预检只对测试张量求和。无策略优化。自检事件存入 `.runtime/checks`，与实际训练日志隔离。成功时输出 `CHECK OK` 或每卡的 `NCCL OK`。
 
 ## 训练和录像
 
-**本节命令会启动训练。** 获得明确的开训指令后再执行。两个任务在不同终端运行。单次启动都从头训练，试训权重不会自动续接到后续实验。环境变量 `DRY_RUN=1` 可以只打印命令。
+**试训和正式训练命令都会启动训练。** 获得明确的开训指令后再执行。每次启动都从头训练，试训权重不会自动续接到后续实验。设置环境变量 `DRY_RUN=1` 可以只打印命令。
 
 ```bash
-# 每种机型先单卡验证 1,001 轮，按第 0 至 1,000 轮编号
-ROBOT=G1 GPUS=0 bash g1.sh smoke
-ROBOT=PM01 GPUS=2 bash g1.sh smoke
+# 单卡试训跑步样例，共 1,001 轮，按第 0 至 1,000 轮编号
+GPUS=0 bash g1.sh smoke
 
-# 单卡验证通过后，每台机器人各用两张卡。以下是建议的起点
-ROBOT=G1 GPUS=0,1 MOTION="$PWD/data/lafan40/*.npz" bash g1.sh train
-ROBOT=PM01 GPUS=2,3 bash g1.sh train
+# 试训通过并准备好 40 段动作后，选用单卡或双卡运行一次
+GPUS=0 MOTION="$PWD/data/lafan40/*.npz" bash g1.sh train
+# 双卡方案建议先做 NCCL 通信预检
+# GPUS=0,1 MOTION="$PWD/data/lafan40/*.npz" bash g1.sh train
 ```
 
 试训每卡 512 环境，缓存 256 步。常规实验默认每卡 2,048 环境，缓存 1,000 步，世界模型批量为环境数的一半，策略批量等于环境数。默认最后一轮 `LAST=40000`，每 `SAVE=4000` 轮保存，编号必须整除。可将 `ENVS` 降到 1,024 或 512 排查显存问题。用稳定期每轮耗时乘剩余轮数估算时间，排除首次编译。
@@ -103,9 +90,8 @@ ROBOT=PM01 GPUS=2,3 bash g1.sh train
 - 多卡日志检查 `weight checksum spread ... OK`。出现 `DIVERGED`、非有限损失、持续早停或显存溢出时，应先定位原因再增加规模。训练回报不能替代独立评测。
 
 ```bash
-# RUN 指某个已训练的运行目录。评测要指定与该机型匹配的逐段 NPZ
-ROBOT=G1 GPUS=0 MOTION="$PWD/data/lafan40/*.npz" bash g1.sh eval "$RUN"
-ROBOT=PM01 GPUS=2 bash g1.sh eval "$PM_RUN"
+# RUN 指某个已训练的运行目录。评测使用逐段 G1 NPZ
+GPUS=0 MOTION="$PWD/data/lafan40/*.npz" bash g1.sh eval "$RUN"
 
 # 按需重渲染，目标文件必须尚不存在
 MUJOCO_GL=egl .runtime/SuperMimic/.venv/bin/python render_video.py \
@@ -124,7 +110,7 @@ bash g1.sh board
 ssh -N -L 6010:127.0.0.1:6010 -L 6011:127.0.0.1:6011 -p PORT USER@HOST
 ```
 
-打开[中文看板](http://127.0.0.1:6010)或 [TensorBoard](http://127.0.0.1:6011)。中文看板每 10 秒刷新，支持切换机型和运行、查看曲线及选择录像。训练前只显示已生成的参考预览。TensorBoard 使用中文标签、使用说明和自定义标量布局，原生导航保留软件自带语言。回合统计、采样速度和峰值显存取自主进程。
+打开[中文看板](http://127.0.0.1:6010)或 [TensorBoard](http://127.0.0.1:6011)。中文看板每 10 秒刷新，可切换不同的 G1 实验、查看曲线和选择录像。训练前只显示已生成的参考预览。TensorBoard 使用中文标签、使用说明和自定义标量布局，原生导航保留软件自带语言。回合统计、采样速度和峰值显存取自主进程。
 
 ## G1 全量扩展
 
@@ -155,4 +141,4 @@ B="$PWD/.runtime/SuperMimic/.venv/bin"
 "$B/python" -m mjlab.scripts.pack_motions --input "$D/npz_final/*.npz" --output "$D/packed_final"
 ```
 
-论文从 142,220 段中按名称排除台阶、道具等，余 129,667 段。再剔除悬高支撑、穿地和静止漂脚，余 129,514 段，约 264.56 小时。[部分筛选细节没有完整公开](https://github.com/HybridRobotics/supermimic/issues/31)，复现版得到 129,543 段。全量训练可把 `MOTION` 指向打包目录，设置 `BONES=1 LAST=320000 SAVE=8000`。该预设启用余弦学习率和复现版的半数无动作噪声采集。独立评测使用 `npz_final/*.npz`。请勿将这些针对 G1 的筛选阈值直接套用到 PM01。
+论文从 142,220 段中按名称排除台阶、道具等，余 129,667 段。再剔除悬高支撑、穿地和静止漂脚，余 129,514 段，约 264.56 小时。[部分筛选细节没有完整公开](https://github.com/HybridRobotics/supermimic/issues/31)，复现版得到 129,543 段。全量训练可把 `MOTION` 指向打包目录，设置 `BONES=1 LAST=320000 SAVE=8000`。该预设启用余弦学习率和复现版的半数无动作噪声采集。独立评测使用 `npz_final/*.npz`。

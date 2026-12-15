@@ -13,16 +13,11 @@ export TORCHINDUCTOR_CACHE_DIR="$runtime/inductor" TRITON_CACHE_DIR="$runtime/tr
 export OMP_NUM_THREADS=2 TORCHINDUCTOR_COMPILE_THREADS=4
 unset PYTHONPATH PYTHONHOME VIRTUAL_ENV
 mode=${1:-help}
-export ROBOT=${ROBOT:-G1}
-export PM01_XML=${PM01_XML:-"$runtime/pm01-sdk/assets/resource/robot/pm01_edu/xml/serial_pm01_edu.xml"}
 gpus=${GPUS:-0}
 fail() { printf '%s\n' "$*" >&2; exit 2; }
-case "$ROBOT" in
-  G1) motion=${MOTION:-"$here/demo/run1_subject5.npz"} ;;
-  PM01) motion=${MOTION:-"$here/demo/pm01_dance.npz"} ;;
-  *) fail "ROBOT must be G1 or PM01" ;;
-esac
-task="SuperMimic-GenCoord-$ROBOT"
+[[ "${ROBOT:-G1}" == G1 ]] || fail "Only Unitree G1 is supported"
+motion=${MOTION:-"$here/demo/run1_subject5.npz"}
+task="SuperMimic-GenCoord-G1"
 
 case "$mode" in
   setup)
@@ -48,19 +43,6 @@ case "$mode" in
     "$bin/sm-eval" --help > "$runtime/eval-help.txt"
     echo "Setup complete. No training was started."
     exit 0 ;;
-  pm01)
-    sdk="$runtime/pm01-sdk"
-    if [[ ! -f "$PM01_XML" ]]; then
-      git clone --filter=blob:none --no-checkout https://github.com/engineai-robotics/engineai_robotics_native_sdk.git "$sdk"
-      git -C "$sdk" sparse-checkout set assets/resource/robot/pm01_edu
-      git -C "$sdk" checkout --detach 6065bb219e3c15cbf93ab240fcfd737d6f007816
-    fi
-    source=${2:-"$here/data/dance.csv"}
-    if [[ ! -f "$source" && -z "${2:-}" ]]; then
-      mkdir -p "$here/data"
-      curl --fail --location --retry 2 -o "$source" https://raw.githubusercontent.com/engineai-robotics/engineai_rl_lab/c53f7ec614e34f1ea514cefb935894082f3d4c2a/datasets/tracking/pm01/dance.csv
-    fi
-    exec "$bin/python" convert_pm01.py --input "$source" --xml "$PM01_XML" --output "$here/demo/pm01_dance.npz" ;;
   board)
     mkdir -p logs
     PYTHONPATH="$runtime/tb-tools" "$bin/tensorboard" --host 127.0.0.1 --port 6011 --logdir "$here/logs" --reload_interval 10 &
@@ -84,7 +66,7 @@ case "$mode" in
     shift
     exec "$bin/python" "$here/convert_lafan.py" "$@" ;;
   smoke|train|eval) ;;
-  *) echo 'Usage: bash g1.sh setup | pm01 [CSV] | convert --out DIR CSV... | check | nccl | board | smoke | train | eval RUN_DIR'
+  *) echo 'Usage: bash g1.sh setup | convert --out DIR CSV... | check | nccl | board | smoke | train | eval RUN_DIR'
      echo 'Set GPUS=0 or GPUS=0,1,2,3 and MOTION=/absolute/path/to/clip.npz or a quoted glob.'
      exit 2 ;;
 esac
@@ -111,7 +93,7 @@ else
     1) lr=0.0002 ;; 2) lr=0.000282842712474619 ;;
     3) lr=0.000346410161513775 ;; 4) lr=0.0004 ;;
   esac
-  name="${ROBOT}_${mode}_${n}gpu_$(date +%Y%m%d-%H%M%S)_$$"
+  name="G1_${mode}_${n}gpu_$(date +%Y%m%d-%H%M%S)_$$"
   cmd=("$bin/python" -u -m torch.distributed.run --standalone --nproc-per-node "$n"
        "$here/train_local.py" "$task"
        --motion-file "$motion" --num-envs "$envs" --env.seed "${SEED:-0}"
@@ -120,7 +102,6 @@ else
        --runner.buffer-size "$buffer" --runner.wm.batch-size "$((envs/2))"
        --runner.policy.batch-size "$envs" --runner.wm.lr "${LR:-$lr}" --runner.policy.lr "${LR:-$lr}")
   if [[ "${BONES:-0}" == 1 ]]; then
-    [[ "$ROBOT" == G1 ]] || fail 'BONES preset is for the G1 dataset only'
     cmd+=(--runner.lr-schedule cosine --runner.lr-decay-iters 250000
           --runner.lr-final-ratio 0.03 --runner.clean-action-frac 0.5)
   fi
