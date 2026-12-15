@@ -1,15 +1,29 @@
 """Read-only Unitree G1 training dashboard. Forward localhost:6010 over SSH."""
 import argparse
+from functools import lru_cache
 import hashlib
 import json
 import math
+import os
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from resources_g1 import sample
 
-FIELDS = "step elapsed_s fps reward episode_length policy_reward wm_loss body_pos joint_pos gpu_gib".split()
+
+FIELDS = frozenset((
+    "step total_steps progress elapsed_s eta_s iter_s fps reward episode_length "
+    "policy_reward wm_loss value_loss grad_norm policy_loss lr wm_lr body_pos "
+    "joint_pos gpu_gib success_rate failed normalized_return cpu_percent ram_gib "
+    "ram_total_gib disk_free_gib disk_total_gib state_free_gib critic_lr"
+).split())
+GPU_FIELD = re.compile(r"gpu[0-9]+_(?:util|mem_gib|total_gib|temp_c|power_w)")
+
+
+def finite(value):
+    return type(value) in (int, float) and abs(value) < 1e100 and math.isfinite(value)
 
 
 def read_log(path):
@@ -25,11 +39,8 @@ def read_log(path):
                 continue
             if not isinstance(entry, dict) or entry.get("robot") != "G1":
                 continue
-            point = {}
-            for field in FIELDS:
-                val = entry.get(field)
-                if type(val) in (int, float) and abs(val) < 1e100 and math.isfinite(val):
-                    point[field] = val
+            point = {k: v for k, v in entry.items()
+                     if (k in FIELDS or GPU_FIELD.fullmatch(k)) and finite(v)}
             if "step" not in point:
                 continue
             if isinstance(entry.get("run"), str):
@@ -46,11 +57,138 @@ def read_log(path):
     return name, points, count
 
 
+@lru_cache(maxsize=12)
+def _log_at(path, mtime_ns, size):
+    # Avoid re-parsing finished runs on each dashboard refresh.
+    return read_log(path)
+
+
 def safe_file(root, path):
     try:
         return path.resolve(strict=True) == path and path.is_relative_to(root) and path.is_file()
     except (OSError, RuntimeError):
         return False
+
+
+def index_video(root, file, videos, kind):
+    if not safe_file(root, file):
+        return None
+    url = "/video/" + hashlib.sha256(str(file).encode()).hexdigest()
+    videos[url] = file
+    return {"name": file.name, "url": url, "kind": kind}
+
+
+def metadata(root, path):
+    if safe_file(root, path):
+        try:
+            if path.stat().st_size <= 1024 * 1024:
+                data = json.loads(path.read_bytes())
+                if isinstance(data, dict):
+                    return data
+        except (OSError, ValueError, RecursionError):
+            pass
+    return {}
+
+
+def evaluations(root, folder, videos):
+    """Only publish summary scalars and two known videos. Do not expose raw logs."""
+    reports, best = [], {}
+    for path in (folder / "best").glob("*.json"):
+        if re.fullmatch(r"[a-f0-9]{64}", path.stem):
+            best[path.stem] = metadata(root, path).get("evaluation_id")
+    for path in (folder / "evaluations").glob("*/summary.json"):
+        data = metadata(root, path)
+        if not finite(data.get("step")) or data.get("robot", "G1") != "G1":
+            continue
+        if data.get("split") not in ("full", "unseen", "validation", "sample"):
+            continue
+        if data.get("mode") not in ("clean", "push"):
+            continue
+        report = {k: data[k] for k in ("step", "clips", "failed", "normalized_return", "push_speed", "pushed",
+                                       "body_pos", "joint_pos") if finite(data.get(k))}
+        rate = data.get("success_rate")
+        if finite(rate) and 0 <= rate <= 1:
+            report["success_rate"] = 100 * rate  # Reports store a fraction, logs a percent.
+        snap = data.get("snapshot")
+        digest = data.get("dataset_sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+            digest = ""
+        current = (data["mode"] == "clean" and data["split"] == "full" and data.get("training_list_checked") is True
+                   and best.get(digest) == path.parent.name)
+        report.update(id=path.parent.name, split=data["split"], mode=data["mode"],
+                      dataset=digest[:12], current_best=current,
+                      snapshot=Path(snap).name if isinstance(snap, str) else "",
+                      best=data.get("best") is True, modified=int(path.stat().st_mtime), videos=[])
+        for name, kind in (("clip.mp4", "evaluation"), ("replay.mp4", "replay")):
+            clip = index_video(root, path.with_name(name), videos, kind)
+            if clip:
+                report["videos"].append(clip)
+        reports.append(report)
+    return sorted(reports, key=lambda r: (r["modified"], r["id"]), reverse=True)
+
+
+def checkpoints(root, folder, reports):
+    """Stat weight files without deserializing arbitrary model or optimizer state."""
+    files = []
+    paths = [(folder / k, t, None) for k, t in (
+        ("actor.pt", "策略权重"), ("critic.pt", "价值网络"), ("world_model.pt", "世界模型"))]
+    paths.extend((p, "ONNX 导出", None) for p in folder.glob("*.onnx"))
+    latest = metadata(root, folder / "latest.json")
+    for p in (folder / "snapshots").glob("it*.pt"):
+        match = re.fullmatch(r"it([0-9]{1,15})[.]pt", p.name)
+        if match:
+            step = int(match[1])
+            current = latest.get("iteration") == step and latest.get("path") == "snapshots/" + p.name
+            paths.append((p, "最新快照" if current else "评测快照", step))
+    for report in reports:
+        base = folder / "evaluations" / report["id"]
+        kind = "当前最佳" if report["current_best"] else "历史最佳" if report["best"] else "评测快照"
+        paths.append((base / "snapshot.pt", kind, report["step"]))
+        for name in ("policy.pt", "policy.onnx"):
+            paths.append((base / "export" / name, "策略导出", report["step"]))
+    for path, kind, step in paths:
+        if not safe_file(root, path):
+            continue
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        files.append({"name": path.relative_to(folder).as_posix(), "step": step, "kind": kind,
+                      "size": stat.st_size, "modified": int(stat.st_mtime)})
+    return sorted(files, key=lambda f: (f["modified"], f["name"]), reverse=True)
+
+
+def recovery(root, folder):
+    """Read only the configured state root, never a location chosen by a log file."""
+    pointer = metadata(root, folder / "recovery.json")
+    step = pointer.get("iteration")
+    if type(step) is not int or step < 0:
+        return None
+    result = {"step": step, "status": "仅有索引，未核对状态文件"}
+    default = f"/dev/shm/supermimic-{os.getuid()}" if hasattr(os, "getuid") else folder / "state"
+    base = Path(os.environ.get("STATE_DIR") or default).expanduser().resolve()
+    state = base / folder.name / f"it{step:07d}"
+    if pointer.get("path") != str(state):
+        return result
+    manifest = metadata(base, state / "manifest.json")
+    files = manifest.get("files")
+    if (manifest.get("format") != "supermimic-g1-a6ae3e2-v1" or manifest.get("iteration") != step
+            or manifest.get("run") != str(folder) or not isinstance(files, dict) or len(files) < 2):
+        return result
+    names = {"shared.pt"} | {f"rank-{i}.pt" for i in range(len(files) - 1)}
+    result["status"] = "状态分片缺失或大小不符"
+    if set(files) != names:
+        return result
+    try:
+        for k, value in files.items():
+            path = state / k
+            if (not safe_file(base, path) or not isinstance(value, dict)
+                    or path.stat().st_size != value.get("size")):
+                return result
+    except OSError:
+        return result
+    result.update(status="分片齐全，未校验哈希", size=sum(v["size"] for v in files.values()))
+    return result
 
 
 def scan(root):
@@ -59,18 +197,21 @@ def scan(root):
         if not safe_file(root, log):
             continue
         try:
-            name, rows, count = read_log(log)
+            stat = log.stat()
+            name, rows, count = _log_at(log, stat.st_mtime_ns, stat.st_size)
             if not rows:
                 continue
             folder = log.parent
             clips = []
             for file in sorted((folder / "videos").glob("*.mp4"), reverse=True):
-                if safe_file(root, file):
-                    url = "/video/" + hashlib.sha256(str(file).encode()).hexdigest()
-                    videos[url] = file
-                    clips.append({"name": file.name, "url": url})
+                clip = index_video(root, file, videos, "training")
+                if clip:
+                    clips.append(clip)
+            reports = evaluations(root, folder, videos)
             runs.append(dict(id=folder.relative_to(root).as_posix(), robot="G1",
-                             name=name or folder.name, modified=int(log.stat().st_mtime),
+                             name=name or folder.name, modified=int(stat.st_mtime),
+                             evaluations=reports, checkpoints=checkpoints(root, folder, reports),
+                             recovery=recovery(root, folder),
                              rows=rows, count=count, clips=clips))
         except OSError:
             continue
@@ -94,7 +235,10 @@ class Dashboard(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers.get("Host", "").split(":")[0] not in ("localhost", "127.0.0.1"):
             return self.send_error(403)
-        route = urlsplit(self.path).path
+        try:
+            route = urlsplit(self.path).path
+        except ValueError:
+            return self.send_error(400)
         try:
             if route == "/":
                 data = PAGE.encode()
@@ -102,6 +246,9 @@ class Dashboard(BaseHTTPRequestHandler):
             elif route == "/api/runs":
                 runs, self.server.videos = scan(self.server.root)
                 data = json.dumps(runs, allow_nan=False).encode()
+                self.send_headers(len(data), "application/json")
+            elif route == "/api/resources":
+                data = json.dumps(sample(), allow_nan=False).encode()
                 self.send_headers(len(data), "application/json")
             elif route == "/api/previews":
                 preview = self.server.root / "previews" / "G1.mp4"
@@ -156,45 +303,79 @@ PAGE = """<!doctype html>
 <style>
 *{box-sizing:border-box}
 [hidden]{display:none!important}
-body{--ink:#087769;--muted:#566d7d;--line:#dce6e9;margin:0;background:#f3f7f8;color:#152c3a;font:14px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums}
-main,header{width:min(1380px,94%);margin:auto}
-header,.row,.bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-header{padding:25px 0 20px}
+body{--ink:#057669;--compare:#6157ba;--muted:#546a7b;--line:#dbe5ea;margin:0;background:#f4f7f9;color:#142e42;font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main,header{width:min(1420px,94%);margin:auto}
+header,.row,.pair,.bar,nav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{padding:22px 0 18px}
 h1,h2,h3,p{margin:0}
-h1{font-size:clamp(20px,3vw,28px);letter-spacing:-.6px}
+h1{font-size:clamp(21px,3vw,27px);letter-spacing:-.5px}
 h2{font-size:17px}
 h3,label{font-size:14px;font-weight:600}
-small,p,#status{color:var(--muted);font-size:13px}
+small,p,#status,.muted{color:var(--muted);font-size:13px}
 .brand{color:var(--ink);font-size:12px;letter-spacing:2px;font-weight:750}
-select,a{padding:8px 12px;border:1px solid var(--line);background:white;color:inherit;font:inherit;border-radius:8px;cursor:pointer;text-decoration:none}
-a{background:#142f40;color:white;font-weight:600}
-a:hover,select:hover{border-color:var(--ink)}
+select,a,button{padding:8px 12px;border:1px solid var(--line);background:white;color:inherit;font:inherit;border-radius:8px;cursor:pointer;text-decoration:none}
+a,button[aria-pressed=true]{background:#142f40;color:white}
+a:hover,select:hover,button:hover{border-color:var(--ink)}
 select{max-width:100%;min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis}
 select:disabled{cursor:default}
-.bar,article{background:white;border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}
-.bar .row{min-width:0;flex:1 1 410px}
-.cards,.plots{display:grid;gap:12px;grid-template-columns:repeat(6,minmax(0,1fr));margin:12px 0 20px}
-.plots{grid-template-columns:repeat(3,minmax(0,1fr))}
-.cards strong{display:block;font-size:clamp(18px,1.7vw,23px);overflow-wrap:anywhere;margin-top:4px}
-.cards article:first-child{background:var(--ink);color:#fff}
-.cards article:first-child small{color:#d5faf5}
-svg{display:block;width:100%;margin-top:6px;cursor:crosshair}
-text{fill:var(--muted);font:12px system-ui}
-.plots b{color:var(--ink)}
-.plots p{padding:38px 0;text-align:center}
-.plots article:nth-child(3),.plots article:nth-child(4){--ink:#425fae}
-.plots article:nth-child(n+5){--ink:#865333}
-.playback{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);align-items:start;gap:24px}
-.playback select{width:100%;margin:12px 0}
-video{width:100%;max-height:480px;background:#142335;border-radius:8px}
-footer{padding:20px 0 30px}
-details{margin-top:8px}
+.bar,article,.sheet,.live{background:white;border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}
+.bar .pair{min-width:0;flex:1 1 410px}
+.bar label:before,.legend span:before{content:"";display:inline-block;width:9px;height:9px;margin-right:6px;border-radius:50%;background:var(--ink)}
+.bar .pair:nth-child(2) label:before,.legend span:nth-child(2):before{background:var(--compare)}
+section,.live{margin-bottom:15px}
+#message{margin:8px 0 12px;overflow-wrap:anywhere}
+#empty{padding:20px 0 4px}
+#progress{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,2fr);gap:12px}
+.progress{background:#104940;color:white;border:0;display:flex;justify-content:center;flex-direction:column;gap:6px}
+.progress p,.progress small{color:#d5faf5}
+.progress strong{font-size:24px}
+.track{height:6px;border-radius:10px;background:#e8eff2;overflow:hidden}
+.track span{display:block;height:100%;background:var(--ink);border-radius:10px}
+.progress .track{height:8px;background:#32665e}
+.progress .track span{background:#87e6c4}
+.cards,.plots,.hardware{display:grid;gap:12px;grid-template-columns:repeat(3,minmax(0,1fr))}
+.cards article{padding:11px 14px}
+.cards strong{display:block;font-size:clamp(17px,1.5vw,22px);overflow-wrap:anywhere}
+.live>summary{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.live>summary:after{content:"展开 ＋";margin-left:auto;color:var(--ink);font-weight:500;font-size:13px}
+.live[open]>summary:after{content:"收起 −"}
+.live summary small{font-weight:400}
+.hardware{grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));margin-top:12px}
+.hardware>div{background:#f4f8fa;padding:10px 14px;border-radius:8px}
+.hardware .track{margin:6px 0}
+.hardware p{font-size:12px}
+#host>div{background:transparent;border:1px solid var(--line)}
+#devices b{color:var(--ink)}
+nav{justify-content:flex-start;gap:6px;margin:18px 0 12px}
+nav button{padding:6px 13px}
+.legend{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:10px;color:var(--muted);overflow-wrap:anywhere}
+.legend span{max-width:100%}
+.plots svg{display:block;width:100%;margin:10px auto;cursor:crosshair}
+text{fill:var(--muted);font:11px system-ui}
+.plots b{color:var(--ink);font-size:14px}
+.plots .compare{color:var(--compare)}
+.plots .values{font-size:13px;display:flex;gap:10px;flex-wrap:wrap}
+.plots p{padding-top:9px;border-top:1px solid var(--line)}
+.plots .missing{text-align:center;padding:32px 0;color:var(--muted)}
+.sheet{overflow:auto;margin-bottom:12px}
+.sheet h2,.sheet p{margin-bottom:6px}
+table{width:100%;text-align:left;font-size:13px;border-collapse:collapse;white-space:nowrap}
+th{font-weight:500;color:var(--muted);background:#f3f7fa}
+th,td{padding:9px 12px;border-bottom:1px solid #e7eef2}
+td:first-child{font-weight:600}
+tr:last-child td{border-bottom:none}
+tr:hover{background:#f3faf9}
+td button{color:var(--ink);font-size:12px;padding:3px 8px;margin-right:5px}
+.playback{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:22px;align-items:start}
+.playback select{width:100%;margin:10px 0}
+#type{font-weight:600;color:var(--ink);font-size:13px}
+video{width:100%;max-height:470px;background:#142335;border-radius:9px}
+footer{padding:8px 0 28px}
 summary{cursor:pointer;color:var(--ink);font-weight:600}
 details p{margin-top:6px}
-#empty{padding:24px 0}
-@media(max-width:1140px){.cards{grid-template-columns:repeat(3,minmax(0,1fr))}.plots{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:760px){.playback{grid-template-columns:minmax(0,1fr);gap:12px}.bar .row{flex-basis:100%}}
-@media(max-width:630px){.plots{grid-template-columns:minmax(0,1fr)}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}header{padding:14px 0}.bar,article{padding:12px}.row{gap:8px}a{padding:6px 10px;font-size:13px}}
+@media(max-width:1140px){.plots{grid-template-columns:repeat(2,minmax(0,1fr))}#progress{grid-template-columns:1fr}}
+@media(max-width:760px){.playback{grid-template-columns:minmax(0,1fr);gap:10px}.bar .pair{flex-basis:100%}.live summary small{display:none}}
+@media(max-width:650px){.plots,.hardware{grid-template-columns:minmax(0,1fr)}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}header{padding:14px 0}.bar,article,.live,.sheet{padding:12px}.row{gap:8px}a,nav button{padding:6px 10px;font-size:13px}}
 </style>
 <header>
  <div><div class="brand">SUPERMIMIC</div><h1>宇树 G1 训练监控</h1></div>
@@ -203,121 +384,312 @@ details p{margin-top:6px}
 </header>
 <main>
  <div class="bar">
-  <div class="row"><label for="run">训练记录</label><select id="run" disabled></select></div>
-  <p id="message"></p>
+  <div class="pair"><label for="run">当前任务</label><select id="run" disabled></select></div>
+  <div class="pair"><label for="compare">对比任务</label><select id="compare" disabled></select></div>
  </div>
  <section id="empty" hidden>
   <h2>暂无 G1 训练记录</h2>
-  <p>首次写入训练日志后，指标和曲线会自动显示。</p>
+  <p>写入第一条日志后，训练进度、任务对比、曲线和检查点会自动显示。</p>
  </section>
+ <section id="overview" hidden>
+  <p id="message"></p>
+  <div id="progress">
+   <article class="progress">
+    <div class="row"><b>总进度</b><strong id="percent"></strong></div>
+    <div id="bar"></div><div class="row"><span id="steps"></span><small id="eta"></small></div>
+   </article>
+   <div class="cards"></div>
+  </div>
+ </section>
+ <details class="live" open>
+  <summary>服务器实时资源 <small>按物理 GPU 编号统计，包含其他进程</small></summary>
+  <div id="devices" class="hardware"></div>
+  <div id="host" class="hardware"></div>
+  <p id="hostInfo"></p>
+ </details>
  <section id="training" hidden>
-  <div class="cards"></div>
-  <div class="row"><h2>训练曲线</h2><p>横轴为训练轮次，移动指针可查看读数。</p></div>
+  <div id="comparison" class="sheet" hidden></div>
+  <nav aria-label="训练数据分类">
+   <button aria-pressed="true">跟踪质量</button><button>模型与优化</button>
+   <button>进度与速度</button><button>资源历史</button>
+   <button>独立评测</button><button>检查点</button>
+  </nav>
+  <div class="legend"></div>
   <div class="plots"></div>
+  <div id="records"></div>
  </section>
  <article class="playback" hidden>
-  <div><h2><label for="clip" style="font-size:inherit">动作回放</label></h2>
+  <div><div class="row"><h2><label for="clip" style="font-size:inherit">动作回放</label></h2><span id="type"></span></div>
    <select id="clip" disabled></select>
    <p id="caption"></p>
   </div>
   <video controls playsinline preload="metadata" hidden></video>
  </article>
  <footer>
-  <p>采样速度和 PyTorch 显存峰值只统计主进程。长日志按间隔抽样，缺失读数显示为 —。</p>
+  <p>曲线横轴为训练轮次，长日志会抽样。指针移到曲线上可查看最近记录，缺失读数显示为 —。</p>
   <details><summary>如何看训练指标和录像</summary>
-   <p>回报与回合长度取最近完成的仿真回合均值。身体位置误差反映跟踪刚体相对位置的偏差，关节角误差是所有关节角度差的向量范数。两项误差越小，动作通常越接近参考。</p>
-   <p>世界模型损失衡量多步状态预测误差。想象回报由世界模型估算，不能代替独立仿真评测。</p>
-   <p>训练录像来自主进程第一个仿真环境，画面跳变可能对应回合重置。参考动作预览只展示动作目标。</p>
+   <p>回报和回合长度取最近完成的仿真回合均值。对比任务时先确认参考动作、随机种子、环境数量与奖励设置。进度仅表示计划轮次完成比例。</p>
+   <p>实时资源来自看板所在主机。资源历史取自训练时的日志。主进程的显存峰值只统计 PyTorch 分配量，单卡实时显存包含其他进程。</p>
+   <p>训练录像可能包含探索和回合重置。参考动作预览只展示目标。比较检查点时，请使用相同动作集、相同扰动条件下的独立评测。</p>
   </details>
  </footer>
 </main>
 <script>
-const metrics=[['reward','平均回合回报'],['episode_length','平均回合长度 · 步'],['body_pos','身体位置误差 · 米'],['joint_pos','关节角误差 · 弧度'],['wm_loss','世界模型损失'],['policy_reward','想象回报']];
+const $=selector=>document.querySelector(selector);
+const run=$('#run'),compare=$('#compare'),clip=$('#clip'),video=$('video');
 const fmt=n=>Number.isFinite(n)?n.toLocaleString('zh-CN',{maximumSignificantDigits:5}):'—';
-const dur=t=>Number.isFinite(t)?Math.floor(t/3600)+'时 '+Math.floor(t%3600/60)+'分 '+Math.floor(t%60)+'秒':'—';
-function plot(box,rows,[key,label]){
- const pts=rows.filter(d=>Number.isFinite(d[key]));
- box.innerHTML='<div class="row"><h3>'+label+'</h3><b>'+fmt(rows.at(-1)[key])+'</b></div>';
- if(!pts.length){box.innerHTML+='<p>暂无数据</p>';return}
- const xs=rows.map(d=>d.step),ys=pts.map(d=>d[key]),lo=Math.min(...ys),hi=Math.max(...ys),left=Math.min(...xs),right=Math.max(...xs);
- const x=d=>65+259*(d.step-left)/(right-left||1), y=d=>hi===lo?59:103-88*(d[key]-lo)/(hi-lo);
- const lines=rows.map((d,i)=>Number.isFinite(d[key])?((i&&Number.isFinite(rows[i-1][key]))?'L':'M')+x(d).toFixed(2)+' '+y(d).toFixed(2):'').join('');
- const last=pts.at(-1);
- box.innerHTML+='<svg viewBox="0 0 340 135"><path d="M65 15H324M65 59H324M65 103H324" stroke="#e6edf2"/><text y="19">'+fmt(hi)+'</text><text y="107">'+fmt(lo)+'</text><text x="65" y="127">'+fmt(left)+'</text><text x="324" text-anchor="end" y="127">'+fmt(right)+'</text><path stroke="var(--ink)" stroke-width="2" fill="none" d="'+lines+'"/><circle r="3" fill="var(--ink)" cx="'+x(last)+'" cy="'+y(last)+'"/></svg>';
- const svg=box.querySelector('svg'),out=box.querySelector('b');
- svg.onpointermove=e=>{const r=svg.getBoundingClientRect(),cx=340*(e.clientX-r.left)/r.width;const d=pts.reduce((a,b)=>Math.abs(x(a)-cx)<Math.abs(x(b)-cx)?a:b);out.textContent='第 '+fmt(d.step)+' 轮 · '+fmt(d[key])};
- svg.onpointerleave=()=>out.textContent=fmt(rows.at(-1)[key]);
+const exact=n=>Number.isFinite(n)?n.toLocaleString('zh-CN'):'—';
+const pct=n=>Number.isFinite(n)?fmt(n)+'%':'—';
+const dur=t=>Number.isFinite(t)&&t>=0?Math.floor(t/3600)+'时 '+Math.floor(t%3600/60)+'分 '+Math.floor(t%60)+'秒':'—';
+const date=t=>new Date(t*1000).toLocaleString('zh-CN');
+const split={full:'全量',unseen:'未见动作',validation:'验证集',sample:'抽样'};
+const mode={clean:'无扰动',push:'推扰'};
+const titles={training:'训练实录',evaluation:'独立评测',replay:'导出回放',reference:'参考动作预览'};
+const captions={
+ training:'录像来自主进程的第一个仿真环境，可能包含回合重置。',
+ evaluation:'使用所选检查点单独运行评测。指标请见独立评测页。',
+ replay:'使用导出策略在独立 MuJoCo 环境中回放。',
+ reference:'这是 G1 的参考动作，只展示目标姿态，不代表训练结果。'
+};
+const groups=[
+ [
+  ['reward','平均回合回报','最近完成回合的累计奖励均值，受回合长度与奖励设置影响。'],
+  ['episode_length','平均回合长度 · 步','最近完成的回合平均持续步数，频繁提前终止会缩短回合。'],
+  ['body_pos','身体位置误差 · 米','跟踪刚体相对位置的平均偏差，越低通常越好。'],
+  ['joint_pos','关节角误差 · 弧度','所有关节角度差的向量范数，并非单关节平均值。'],
+  ['success_rate','成功率 · %','训练日志中记录的动作成功比例，请结合动作集与采样方式判断。'],
+  ['failed','失败数','训练日志记录的失败数，比较前应确认动作总数一致。'],
+  ['normalized_return','归一化回报','训练日志中的归一化指标，独立评测结果单列。']
+ ],
+ [
+  ['wm_loss','世界模型损失','多步状态预测的加权误差，需结合实际跟踪结果判断。'],
+  ['policy_loss','策略损失','训练器记录的策略优化目标。指标缺失时不从回报反推。'],
+  ['value_loss','价值函数损失','价值预测与训练目标的偏差。'],
+  ['grad_norm','梯度范数','策略梯度大小。突增时检查损失与仿真回报。'],
+  ['policy_reward','想象轨迹回报率','由世界模型预测，不能直接当作真实仿真回报。'],
+  ['lr','策略学习率','策略参数更新的步长。'],
+  ['wm_lr','世界模型学习率','动力学模型参数更新的步长。'],
+  ['critic_lr','价值网络学习率','价值函数参数更新的步长。']
+ ],
+ [
+  ['progress','总进度 · %','按计划轮次计算，与动作成功率分开统计。'],
+  ['iter_s','每轮耗时 · 秒','单轮训练所需时间，编译和保存检查点可能引起波动。'],
+  ['fps','采样速度 · 步/秒','主进程每秒采样步数，不能直接乘卡数作为实测总速度。'],
+  ['elapsed_s','已用时间 · 秒','本次运行累计用时。'],
+  ['eta_s','预计剩余 · 秒','按训练速度估算，启动阶段误差可能较大。'],
+  ['total_steps','计划轮次','本次运行设定的目标。']
+ ],
+ [
+  ['gpu_gib','主进程峰值显存 · GiB','仅统计主进程 PyTorch 分配峰值。'],
+  ['cpu_percent','CPU 使用率 · %','两次采样间非空闲 CPU 时间的占比。'],
+  ['ram_gib','系统内存已用 · GiB','内存总量减去可用内存。'],
+  ['ram_total_gib','系统总内存 · GiB','主机可见的内存总量。'],
+  ['disk_free_gib','磁盘可用 · GiB','训练工作目录所在文件系统剩余空间。'],
+  ['disk_total_gib','磁盘总量 · GiB','训练工作目录所在文件系统总量。'],
+  ['state_free_gib','恢复目录可用 · GiB','完整恢复状态所在文件系统的可用空间。']
+ ]
+];
+const gpuLabels={util:'使用率 · %',mem_gib:'显存已用 · GiB',total_gib:'显存总量 · GiB',temp_c:'温度 · ℃',power_w:'功耗 · W'};
+let items=[],hasPreview=false,selected=[],clips=[],tab=0;
+function node(parent,tag,text,cls){
+ const el=document.createElement(tag);
+ if(text!==undefined)el.textContent=text;
+ if(cls)el.className=cls;
+ parent.append(el);return el;
 }
 function choose(sel,choices,label){
  const old=sel.value;
- sel.replaceChildren(...choices.map(([k,t])=>new Option(t,k)));
- if(choices.some(([k])=>k===old))sel.value=old;
+ sel.replaceChildren(...choices.map(([key,text])=>new Option(text,key)));
+ if(choices.some(([key])=>key===old))sel.value=old;
  sel.disabled=!choices.length;
  if(sel.disabled)sel.add(new Option(label,''));
 }
-const run=document.getElementById('run'),clip=document.getElementById('clip');
-const video=document.querySelector('video'),cards=document.querySelector('.cards'),plots=document.querySelector('.plots');
-const preview='/previews/G1.mp4';
-let items=[],hasPreview=false;
-
+function bar(parent,value){
+ if(!Number.isFinite(value))return;
+ const line=node(parent,'div',undefined,'track');
+ node(line,'span').style.width=Math.min(100,Math.max(0,value))+'%';
+}
+function hardware(data){
+ $('#host').replaceChildren();$('#devices').replaceChildren();
+ const ids=new Set(Object.keys(data).map(k=>/^gpu([0-9]+)_/.exec(k)?.[1]).filter(Boolean));
+ for(const id of [...ids].sort((a,b)=>a-b)){
+  const gpu=node($('#devices'),'div'),row=node(gpu,'div',undefined,'row');
+  const val=k=>data['gpu'+id+'_'+k];
+  node(row,'b','GPU '+id);node(row,'strong',pct(val('util')));
+  bar(gpu,val('util'));
+  node(gpu,'p','显存 '+fmt(val('mem_gib'))+' / '+fmt(val('total_gib'))+' GiB');
+  node(gpu,'p','温度 '+fmt(val('temp_c'))+' ℃ · 功耗 '+fmt(val('power_w'))+' W');
+ }
+ const ratio=(n,total)=>total>0?100*n/total:NaN;
+ for(const [name,value,percent] of [
+  ['CPU 使用率',pct(data.cpu_percent),data.cpu_percent],
+  ['系统内存已用',fmt(data.ram_gib)+' / '+fmt(data.ram_total_gib)+' GiB',ratio(data.ram_gib,data.ram_total_gib)],
+  ['磁盘可用',fmt(data.disk_free_gib)+' / '+fmt(data.disk_total_gib)+' GiB',ratio(data.disk_free_gib,data.disk_total_gib)]]){
+   const box=node($('#host'),'div'),row=node(box,'div',undefined,'row');
+   node(row,'small',name);node(row,'b',value);bar(box,percent);
+ }
+ $('#hostInfo').textContent=ids.size?'':'未读取到 GPU 计数器。';
+}
+function plot(series,[key,label,help]){
+ const card=node($('.plots'),'article');
+ node(card,'h3',label);
+ const values=node(card,'div',undefined,'values');
+ const sets=series.map((rows,i)=>({rows,pts:rows.filter(d=>Number.isFinite(d[key])),
+  color:i?'var(--compare)':'var(--ink)',out:node(values,'b','—',i?'compare':'')}));
+ const all=sets.flatMap(s=>s.pts),xs=series.flat().map(d=>d.step);
+ if(!all.length){node(card,'div','暂无读数','missing');node(card,'p',help);return}
+ const ys=all.map(d=>d[key]),lo=Math.min(...ys),hi=Math.max(...ys),left=Math.min(...xs),right=Math.max(...xs);
+ const x=d=>65+259*(d.step-left)/(right-left||1),y=d=>hi===lo?59:103-88*(d[key]-lo)/(hi-lo);
+ const marks=sets.map(({rows,pts,color},idx)=>{
+  if(!pts.length)return '';
+  const lines=rows.map((d,i)=>Number.isFinite(d[key])?((i&&Number.isFinite(rows[i-1][key]))?'L':'M')+x(d).toFixed(2)+' '+y(d).toFixed(2):'').join('');
+  const last=pts.at(-1);
+  return '<path stroke="'+color+'" stroke-width="2" stroke-dasharray="'+(idx?'5 3':'none')+'" fill="none" d="'+lines+'"/><circle r="3" fill="'+color+'" cx="'+x(last)+'" cy="'+y(last)+'"/>';
+ }).join('');
+ const tick=v=>String(fmt(v)).length>9?v.toExponential(2):fmt(v);
+ card.insertAdjacentHTML('beforeend','<svg viewBox="0 0 340 135"><path d="M65 15H324M65 59H324M65 103H324" stroke="#e6edf2"/><text y="19">'+tick(hi)+'</text><text y="107">'+tick(lo)+'</text><text x="65" y="127">'+exact(left)+'</text><text x="324" text-anchor="end" y="127">'+exact(right)+'</text>'+marks+'<line y1="10" y2="105" stroke="#9bafbd" visibility="hidden"/></svg>');
+ node(card,'p',help);
+ const svg=card.querySelector('svg'),guide=svg.querySelector('line');
+ svg.onpointermove=e=>{
+  const r=svg.getBoundingClientRect(),cx=Math.max(65,Math.min(324,340*(e.clientX-r.left)/r.width));
+  guide.setAttribute('visibility','visible');guide.setAttribute('x1',cx);guide.setAttribute('x2',cx);
+  for(const {pts,out} of sets){
+   if(!pts.length)continue;
+   const d=pts.reduce((a,b)=>Math.abs(x(a)-cx)<Math.abs(x(b)-cx)?a:b);
+   out.textContent='第 '+exact(d.step)+' 轮 · '+fmt(d[key]);
+  }
+ };
+ svg.onpointerleave=()=>{
+  guide.setAttribute('visibility','hidden');
+  for(const s of sets)s.out.textContent=fmt(s.rows.at(-1)?.[key]);
+ };
+ svg.onpointerleave();
+}
+function table(parent,headers,rows){
+ const t=node(parent,'table'),head=node(node(t,'thead'),'tr');
+ for(const title of headers)node(head,'th',title);
+ const body=node(t,'tbody');
+ for(const row of rows){
+  const tr=node(body,'tr');
+  for(const v of row){
+   const td=node(tr,'td');
+   if(v instanceof HTMLElement)td.append(v);else td.textContent=v;
+  }
+ }
+}
 function play(){
- const url=clip.value;
- video.hidden=!url;
- document.getElementById('caption').textContent=url===preview
-  ? '参考动作预览只展示 G1 的目标动作，可用于核对动作与姿态。'
-  : '训练实录来自所选运行的第一个仿真环境。';
- if(url===video.dataset.url)return;
- video.dataset.url=url;
- if(url)video.src=url;
+ const current=clips.find(c=>c.url===clip.value);
+ $('.playback').hidden=!current;
+ video.hidden=!current;
+ $('#type').textContent=current?titles[current.kind]:'';
+ $('#caption').textContent=current?captions[current.kind]:'';
+ if(clip.value===video.dataset.url)return;
+ video.dataset.url=clip.value;
+ if(current)video.src=current.url;
  else{video.removeAttribute('src');video.load()}
 }
-
-function clipLabel(name){
- const match=/^G1_it([0-9]+)[.]mp4$/.exec(name);
- return match?'训练实录 · 第 '+Number(match[1]).toLocaleString('zh-CN')+' 轮':name;
+function videos(){
+ clips=[];
+ for(const [i,item] of selected.entries()){
+  const prefix=selected.length===2?(i?'对比 · ':'当前 · '):'';
+  for(const c of item.clips){
+   const it=/^G1_it([0-9]+)[.]mp4$/.exec(c.name);
+   clips.push({...c,label:prefix+'训练实录 · '+(it?'第 '+exact(Number(it[1]))+' 轮':c.name)});
+  }
+  for(const r of item.evaluations)for(const c of r.videos){
+   clips.push({...c,label:prefix+titles[c.kind]+' · 第 '+exact(r.step)+' 轮 · '+split[r.split]+' · '+mode[r.mode]+' · '+r.id});
+  }
+ }
+ if(hasPreview)clips.push({url:'/previews/G1.mp4',kind:'reference',label:'参考动作预览 · 非训练'});
+ choose(clip,clips.map(c=>[c.url,c.label]),'暂无视频');play();
 }
-
+function showRecords(item){
+ const block=node($('#records'),'div',undefined,'sheet');
+ node(block,'h2',item.name);
+ if(tab===4){
+  if(!item.evaluations.length){node(block,'p','尚无独立评测结果。');return}
+  node(block,'p','按评测时间倒序显示。请核对动作集和扰动条件后再比较。');
+  table(block,['轮次','动作集','条件','片段数','成功率','失败数','归一化回报','身体误差 · 米','关节误差 · 弧度','最佳记录','录像','评测编号','数据指纹'],item.evaluations.map(r=>{
+   const links=document.createElement('span');
+   for(const c of r.videos){
+    const button=node(links,'button',titles[c.kind]);
+    button.onclick=()=>{clip.value=c.url;play();video.scrollIntoView({block:'center'})};
+   }
+   const condition=r.mode==='push'?'推扰 '+fmt(r.push_speed)+' 米/秒 · '+exact(r.pushed)+' 段':mode[r.mode];
+   return [exact(r.step),split[r.split],condition,exact(r.clips),pct(r.success_rate),exact(r.failed),fmt(r.normalized_return),fmt(r.body_pos),fmt(r.joint_pos),r.current_best?'当前最佳':r.best?'曾入选':'—',r.videos.length?links:'—',r.id,r.dataset||'—'];
+  }));
+ }else{
+  node(block,'p','目录 '+item.id+' · 只列文件及大小，不加载模型。');
+  const rec=item.recovery;
+  node(block,'p',rec?'完整恢复状态 · 第 '+exact(rec.step)+' 轮 · '+rec.status+(rec.size?' · '+fmt(rec.size/1073741824)+' GiB':''):'暂无完整恢复索引。单独的模型权重和评测快照不能完整续训。');
+  if(!item.checkpoints.length){node(block,'p','尚无检查点。');return}
+  table(block,['相对路径','训练轮次','文件类型','大小 · MiB','修改时间'],item.checkpoints.map(c=>
+   [c.name,exact(c.step),c.kind,fmt(c.size/1048576),date(c.modified)]));
+ }
+}
+function showTab(){
+ const legend=$('.legend');
+ legend.replaceChildren();$('.plots').replaceChildren();$('#records').replaceChildren();
+ if(!selected.length)return;
+ if(tab>=4){selected.forEach(showRecords);return}
+ selected.forEach((item,i)=>node(legend,'span',(i?'对比 · ':'当前 · ')+item.name));
+ const series=selected.map(r=>r.rows);
+ for(const metric of groups[tab])plot(series,metric);
+ if(tab===3){
+  const gpuKeys=new Set();
+  for(const rows of series)for(const row of rows)for(const key of Object.keys(row))if(/^gpu[0-9]+_/.test(key))gpuKeys.add(key);
+  for(const key of [...gpuKeys].sort()){
+   const [,id,k]=/^gpu([0-9]+)_(.*)$/.exec(key);
+   plot(series,[key,'GPU '+id+' '+gpuLabels[k],'物理显卡在训练采样时的整卡读数。']);
+  }
+ }
+}
 function draw(){
  const item=items.find(r=>r.id===run.value);
- document.getElementById('training').hidden=!item;
- document.getElementById('empty').hidden=Boolean(item);
- const videos=(item?.clips||[]).map(c=>[c.url,clipLabel(c.name)]);
- if(hasPreview)videos.push([preview,'参考动作预览 · 非训练']);
- document.querySelector('.playback').hidden=videos.length===0;
- choose(clip,videos,'暂无视频');
- play();
- const msg=document.getElementById('message');
- cards.replaceChildren();
- plots.replaceChildren();
- if(!item){msg.textContent='29 个关节';return}
- msg.textContent=item.count.toLocaleString('zh-CN')+' 条记录 · 日志更新于 '+new Date(item.modified*1000).toLocaleString('zh-CN');
+ choose(compare,[['','不对比'],...items.filter(r=>r!==item).map(r=>[r.id,r.name])],'不对比');
+ compare.disabled=items.length<2;
+ const other=items.find(r=>r.id===compare.value);
+ selected=[item,other].filter(Boolean);
+ $('#overview').hidden=$('#training').hidden=!item;
+ $('#empty').hidden=Boolean(item);
+ videos();
+ if(!item)return;
  const d=item.rows.at(-1);
- const stats=[
-  ['训练轮次',d.step.toLocaleString('zh-CN')],['训练时长',dur(d.elapsed_s)],
-  ['采样速度 · FPS',fmt(d.fps)],['平均回合回报',fmt(d.reward)],
-  ['平均回合长度 · 步',fmt(d.episode_length)],['显存峰值 · GiB',fmt(d.gpu_gib)]
- ];
- for(const [label,value] of stats){
-  const card=document.createElement('article');
-  card.innerHTML='<small>'+label+'</small><strong>'+value+'</strong>';
-  cards.append(card);
+ $('#message').textContent=exact(item.count)+' 条记录 · 日志更新于 '+date(item.modified);
+ $('#percent').textContent=pct(d.progress);
+ $('#bar').replaceChildren();bar($('#bar'),d.progress);
+ $('#steps').textContent='第 '+exact(d.step)+' / '+exact(d.total_steps)+' 轮';
+ $('#eta').textContent='预计剩余 '+dur(d.eta_s);
+ const cards=$('.cards');
+ cards.replaceChildren();
+ for(const [label,value] of [
+  ['训练时长',dur(d.elapsed_s)],['每轮耗时 · 秒',fmt(d.iter_s)],['采样速度 · 步/秒',fmt(d.fps)],
+  ['平均回合回报',fmt(d.reward)],['平均回合长度 · 步',fmt(d.episode_length)],['主进程显存峰值 · GiB',fmt(d.gpu_gib)]]){
+  const card=node(cards,'article');node(card,'small',label);node(card,'strong',value);
  }
- for(const metric of metrics){
-  const box=document.createElement('article');
-  plots.append(box);
-  plot(box,item.rows,metric);
- }
+ const block=$('#comparison');
+ block.hidden=!other;block.replaceChildren();
+ if(other)table(block,['任务','轮次','进度','回合回报','世界模型损失','身体误差 · 米','关节误差 · 弧度','每轮耗时 · 秒','采样速度 · 步/秒'],selected.map(r=>{
+  const e=r.rows.at(-1);return [r.name,exact(e.step),pct(e.progress),fmt(e.reward),fmt(e.wm_loss),fmt(e.body_pos),fmt(e.joint_pos),fmt(e.iter_s),fmt(e.fps)];
+ }));
+ showTab();
 }
-run.onchange=draw;
-clip.onchange=play;
+const buttons=document.querySelectorAll('nav button');
+buttons.forEach((b,i)=>b.onclick=()=>{
+ tab=i;buttons.forEach(v=>v.setAttribute('aria-pressed',String(b===v)));showTab();
+});
+run.onchange=compare.onchange=draw;clip.onchange=play;
 
+async function read(url){
+ const response=await fetch(url);
+ if(!response.ok)throw Error();
+ return response.json();
+}
 async function refresh(){
- const status=document.getElementById('status');
+ const status=$('#status');
  try{
-  const [logs,refs]=await Promise.all([fetch('/api/runs'),fetch('/api/previews')]);
-  if(!logs.ok||!refs.ok)throw Error();
-  items=await logs.json();
-  hasPreview=(await refs.json()).includes('G1');
+  const [logs,refs]=await Promise.all([read('/api/runs'),read('/api/previews')]);
+  items=logs;hasPreview=refs.includes('G1');
   choose(run,items.map(r=>[r.id,r.name]),'暂无运行');
   draw();
   status.textContent='每 10 秒刷新 · '+new Date().toLocaleTimeString('zh-CN');
@@ -326,7 +698,12 @@ async function refresh(){
  }
  setTimeout(refresh,10000);
 }
-refresh();
+async function resources(){
+ try{hardware(await read('/api/resources'))}
+ catch{$('#host').replaceChildren();$('#devices').replaceChildren();$('#hostInfo').textContent='资源读取失败，10 秒后重试。'}
+ setTimeout(resources,10000);
+}
+refresh();resources();
 </script></html>"""
 
 
