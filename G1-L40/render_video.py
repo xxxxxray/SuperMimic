@@ -1,4 +1,4 @@
-"""Render a saved 50 Hz training trace. Set MUJOCO_GL before launching Python."""
+"""Render saved 50 Hz G1 traces. Set MUJOCO_GL before launching Python."""
 import argparse
 import os
 from pathlib import Path
@@ -11,12 +11,32 @@ from PIL import Image, ImageDraw, ImageFont
 
 
 WIDTH, HEIGHT = 960, 540
-CJK = Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc")
+KINDS = {"reference": ("参考预览", "Reference preview"),
+         "training": ("训练", "Training"), "eval": ("独立评测", "Evaluation")}
+
+
+def chinese_font():
+    candidates = [(os.environ.get("VIDEO_FONT"), 0),
+                  ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 2),
+                  ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+                  ("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0),
+                  (Path(os.getenv("WINDIR", "C:/Windows")) / "Fonts/msyhbd.ttc", 0)]
+    for path, face in candidates:
+        if path and Path(path).is_file():
+            try:
+                ImageFont.truetype(str(path), 16, index=face)
+                return str(path), face
+            except OSError:
+                continue
+    return None
+
+
+CJK = chinese_font()
 
 
 def font(size):
-    if CJK.is_file():
-        return ImageFont.truetype(str(CJK), size, index=2)
+    if CJK:
+        return ImageFont.truetype(CJK[0], size, index=CJK[1])
     for name in ("DejaVuSans-Bold.ttf", "arialbd.ttf", "LiberationSans-Bold.ttf"):
         try:
             return ImageFont.truetype(name, size)
@@ -28,28 +48,86 @@ def font(size):
         return ImageFont.load_default()
 
 
-def annotate(rgb, robot, step, resets, recent, index, total, fonts, reference=False):
+def text_value(value):
+    if isinstance(value, bytes):
+        value = value.decode("utf-8")
+    return " ".join(str(value).split())
+
+
+def load_trace(path, nq):
+    with np.load(path, allow_pickle=False) as trace:
+        poses, resets, steps = trace["qpos"], trace["reset"], trace["steps"]
+        reference = trace.get("reference_qpos")
+        kind = "reference" if path.name == "reference.npz" else "training"
+        if "kind" in trace:
+            kind = text_value(trace["kind"].item())
+        if trace["fps"].item() != 50 or text_value(trace["robot"].item()) != "G1":
+            raise ValueError("Expected a 50 Hz G1 trace")
+        names = trace.get("motion_name", np.array(""))
+    count = len(poses)
+    if (kind not in KINDS or count == 0 or poses.shape != (count, nq)
+            or not np.isfinite(poses).all() or resets.shape != (count,)
+            or resets.dtype != np.bool_ or steps.shape != (count,)
+            or not np.issubdtype(steps.dtype, np.integer)):
+        raise ValueError("Invalid or mismatched G1 trace")
+    if reference is not None and (reference.shape != poses.shape or not np.isfinite(reference).all()):
+        raise ValueError("reference_qpos must have the same shape as qpos and finite values")
+    if names.dtype.kind not in "US" or names.shape not in ((), (count,)):
+        raise ValueError("motion_name must be a string or one string per input frame")
+    labels = [text_value(names.item())] * count if not names.ndim else [text_value(n) for n in names]
+    return poses, resets, steps, reference, kind, labels
+
+
+def fit_name(text, face, width):
+    # Keep both ends: the performer ID is often at the end of a long filename.
+    if not CJK:
+        text = text.encode("ascii", "replace").decode()
+    if face.getlength(text) <= width:
+        return text
+    lo, hi = 0, len(text) // 2
+    while hi - lo > 1:
+        n = (lo + hi) // 2
+        if face.getlength(text[:n] + " ... " + text[-n:]) <= width:
+            lo = n
+        else:
+            hi = n
+    return text[:lo] + " ... " + (text[-lo:] if lo else "")
+
+
+def annotate(rgb, kind, name, step, resets, recent, index, total, fonts, split, markers):
     frame = Image.fromarray(rgb)
     draw = ImageDraw.Draw(frame, "RGBA")
-    dark, accent = (12, 24, 37, 226), "#67e6ca"
-    draw.rounded_rectangle((18, 16, 320, 66), 10, fill=dark)
-    draw.text((34, 40), robot, font=fonts[0], anchor="lm", fill=accent)
-    draw.line((121, 28, 121, 54), fill="#536576", width=1)
-    if reference:
-        label = "参考动作 · 非训练" if CJK.is_file() else "Reference only"
-    else:
-        label = f"训练  第 {step:,} 轮" if CJK.is_file() else f"Iteration  {step:,}"
-    draw.text((138, 40), label, font=fonts[1], anchor="lm", fill="white")
-    draw.rounded_rectangle((778, 16, 942, 66), 10, fill=dark)
-    reset_label = f"重置  {resets:,} 次" if CJK.is_file() else f"Resets  {resets:,}"
-    draw.text((860, 40), reset_label, font=fonts[1], anchor="mm",
-              fill="#ffb65d" if recent else "white")
-    draw.rounded_rectangle((18, 484, 246, 520), 8, fill=dark)
-    clock = "仿真时间" if CJK.is_file() else "Simulation"
-    draw.text((32, 501), f"{clock}    {index/50:05.2f} / {total/50:05.2f} s",
-              font=fonts[2], anchor="lm", fill="white")
-    draw.rectangle((0, HEIGHT - 4, WIDTH, HEIGHT), fill=dark)
-    draw.rectangle((0, HEIGHT - 4, WIDTH * (index + 1) / total, HEIGHT), fill=accent)
+    dark, accent, orange = (10, 23, 37, 232), "#70edd1", "#ffbc65"
+    draw.rectangle((0, 0, WIDTH, 56), fill=dark)
+    draw.text((22, 27), "G1", font=fonts[0], anchor="lm", fill=accent)
+    draw.line((81, 15, 81, 41), fill="#526474", width=1)
+    label = KINDS[kind][0 if CJK else 1]
+    if kind != "reference":
+        label += f"    第 {step:,} 轮" if CJK else f"    Iteration {step:,}"
+    draw.text((102, 27), label, font=fonts[1], anchor="lm", fill="white")
+    reset_label = f"重置  {resets:,} 次" if CJK else f"Resets  {resets:,}"
+    draw.text((938, 27), reset_label, font=fonts[1], anchor="rm",
+              fill=orange if recent else "white")
+    if split:
+        draw.line((WIDTH // 2, 57, WIDTH // 2, 485), fill=dark, width=2)
+        captions = ("策略轨迹", "参考动作") if CJK else ("Policy", "Reference")
+        if kind == "reference":
+            captions = ("预览动作", "参考动作") if CJK else ("Preview", "Reference")
+        for side, caption in enumerate(captions):
+            x = 18 + side * (WIDTH // 2)
+            draw.rounded_rectangle((x, 72, x + 110, 105), radius=7, fill=dark)
+            draw.text((x + 55, 87), caption, anchor="mm", font=fonts[2],
+                      fill=accent if not side else "#acd5ff")
+    draw.rectangle((0, 485, WIDTH, HEIGHT), fill=dark)
+    draw.text((22, 508), "动作" if CJK else "Motion", font=fonts[2], anchor="lm", fill=accent)
+    name = name or ("未记录" if CJK else "Unknown")
+    draw.text((100, 508), fit_name(name, fonts[2], 625), font=fonts[2], anchor="lm", fill="white")
+    draw.text((938, 508), f"{(index+1)/50:05.2f} / {total/50:05.2f} s",
+              font=fonts[2], anchor="rm", fill="white")
+    draw.rectangle((0, HEIGHT - 5, WIDTH, HEIGHT), fill="#476072")
+    draw.rectangle((0, HEIGHT - 5, WIDTH * (index + 1) / total, HEIGHT), fill=accent)
+    for x in markers:
+        draw.rectangle((x, HEIGHT - 11, x + 2, HEIGHT), fill=orange)
     return frame.tobytes()
 
 
@@ -69,16 +147,10 @@ def render(model_path, trace_path, output):
     if output.exists():
         raise FileExistsError(output)
     model = mj.MjModel.from_binary_path(str(model_path))
-    with np.load(trace_path, allow_pickle=False) as trace:
-        poses, resets, steps = trace["qpos"], trace["reset"], trace["steps"]
-        robot = str(trace["robot"].item())
-        if trace["fps"].item() != 50 or robot != "G1":
-            raise ValueError("Expected a 50 Hz G1 trace")
+    poses, resets, steps, reference, kind, labels = load_trace(trace_path, model.nq)
     count = len(poses)
-    if (count == 0 or poses.shape != (count, model.nq) or not np.isfinite(poses).all()
-            or resets.shape != (count,) or resets.dtype != np.bool_
-            or steps.shape != (count,) or not np.issubdtype(steps.dtype, np.integer)):
-        raise ValueError("Invalid or mismatched training trace")
+    tracks = [poses] if reference is None else [poses, reference]
+    split = len(tracks) == 2
     free = np.flatnonzero(model.jnt_type == mj.mjtJoint.mjJNT_FREE)
     if len(free) != 1:
         raise ValueError("Expected one floating robot base")
@@ -94,12 +166,14 @@ def render(model_path, trace_path, output):
         model.vis.rgba.fog[:] = [0.14, 0.19, 0.25, 1.0]
         model.vis.map.fogstart = 3.0 / model.stat.extent
         model.vis.map.fogend = 9.0 / model.stat.extent
-    camera = mj.MjvCamera()
-    camera.azimuth, camera.elevation, camera.distance = 135, -24, 2.75
+    cameras = [mj.MjvCamera() for _ in tracks]
+    for camera in cameras:
+        camera.azimuth, camera.elevation, camera.distance = 135, -24, 3.0 if split else 2.85
     options = mj.MjvOption()
     options.sitegroup[:] = 0
-    fonts = (font(23), font(18), font(14))
+    fonts = (font(24), font(20), font(16))
     totals = np.cumsum(resets)
+    markers = (np.flatnonzero(resets) * (WIDTH - 2) // count).tolist()
     output.parent.mkdir(parents=True, exist_ok=True)
     # Only completed files are visible to the dashboard. Hard-link creation
     # also fails if a concurrent renderer has already published this name.
@@ -110,26 +184,30 @@ def render(model_path, trace_path, output):
                "-framerate", "25", "-i", "pipe:0", "-an", "-c:v", "libx264",
                "-threads", "2", "-preset", "veryfast", "-crf", "19",
                "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(video)]
-        with mj.Renderer(model, height=HEIGHT, width=WIDTH) as renderer:
+        with mj.Renderer(model, height=HEIGHT, width=WIDTH // len(tracks)) as renderer:
             with subprocess.Popen(cmd, stdin=subprocess.PIPE) as encoder:
                 # Each pair uses its last pose. Include reset events on both
                 # ticks and jump the camera immediately at episode boundaries.
                 for start in range(0, count, 2):
                     i = min(start + 1, count - 1)
-                    data.qpos[:] = poses[i]
-                    mj.mj_forward(model, data)
-                    center = data.xpos[root].copy()
-                    center[2] = max(0.48, center[2] - 0.04)
-                    if start == 0 or resets[start:i + 1].any():
-                        camera.lookat[:] = center
-                    else:
-                        camera.lookat[:] += (center - camera.lookat) * 0.35
-                    renderer.update_scene(data, camera=camera, scene_option=options)
-                    if needs_ground:
-                        draw_ground(renderer.scene, center)
+                    views = []
+                    for camera, track in zip(cameras, tracks, strict=True):
+                        data.qpos[:] = track[i]
+                        mj.mj_forward(model, data)
+                        center = data.xpos[root].copy()
+                        center[2] = max(0.48, center[2] - 0.04)
+                        if start == 0 or resets[start:i + 1].any():
+                            camera.lookat[:] = center
+                        else:
+                            camera.lookat[:] += (center - camera.lookat) * 0.35
+                        renderer.update_scene(data, camera=camera, scene_option=options)
+                        if needs_ground:
+                            draw_ground(renderer.scene, center)
+                        views.append(renderer.render())
                     recent = resets[max(0, i - 24):i + 1].any()
-                    pixels = annotate(renderer.render(), robot, steps[i], totals[i],
-                                      recent, i, count, fonts, trace_path.name == "reference.npz")
+                    rgb = np.concatenate(views, axis=1) if split else views[0]
+                    pixels = annotate(rgb, kind, labels[i], steps[i], totals[i],
+                                      recent, i, count, fonts, split, markers)
                     encoder.stdin.write(pixels)
                 encoder.stdin.close()
                 if encoder.wait():
@@ -137,7 +215,7 @@ def render(model_path, trace_path, output):
         if video.stat().st_size == 0:
             raise RuntimeError("ffmpeg produced an empty video")
         os.link(video, output)
-    print(f"{output} | {robot} | {(count + 1) // 2} frames at 25 fps | {totals[-1]} resets")
+    print(f"{output} | G1 {kind} | {(count + 1) // 2} frames at 25 fps | {totals[-1]} resets")
 
 
 if __name__ == "__main__":
