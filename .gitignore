@@ -1,0 +1,28 @@
+# Original local paper and session state
+/.omx/
+/arXiv-2610.28480v1/
+/2610.28480v1*.pdf
+
+# Credentials, environments, input data and generated outputs
+.env
+.env.*
+*.pem
+*.key
+.netrc
+.venv/
+__pycache__/
+*.py[cod]
+.runtime/
+.cache/
+data/
+demo/
+logs/
+wandb/
+runs/
+*.npz
+*.npy
+*.pt
+*.pth
+*.onnx
+*.tar.gz
+*.zip
